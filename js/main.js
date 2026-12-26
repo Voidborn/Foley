@@ -84,7 +84,7 @@ function list() {
   app.replaceChildren(
     h('header', {}, h('h1', {}, 'Foley'), ibtn('more', 'More', () => menu('Foley', [
       S.sounds.length && ['Export all sounds', () => exportSheet(S.sounds)], S.sounds.length && ['Back up everything', backup], ['Restore a backup', () => pick('.zip,application/zip', false, f => restore(f[0]))], ['Add the example sound', addExample]]))),
-    iOS && !standalone && h('aside', {}, h('b', {}, 'Add Foley to your Home Screen before you record.'), ' Tap Share in Safari, then “Add to Home Screen”. The Home Screen app has its own storage, so sounds made here in Safari won’t show up there.'),
+    ...(standalone || !iOS ? [] : [h('aside', {}, h('b', {}, 'Add Foley to your Home Screen before you record.'), ' Tap Share in Safari, then “Add to Home Screen”. The Home Screen app has its own storage, so sounds made here in Safari won’t show up there.')]),
     S.sounds.length ? h('ul', {}, S.sounds.map(row)) : h('div', { class: 'empty' }, h('p', {}, 'Make a sound effect from layers: record a few noises, line them up, bend them into shape.'), btn('Try the example sound', addExample)),
     h('footer', {}, btn('New sound', () => ask('New sound', '', 'Create', n => { const s = newSound(n); S.sounds.push(s); store.putSound(s).catch(fail); store.persist(); openSound(s); }, `Sound ${S.sounds.length + 1}`), 'pri wide', 'plus')));
 }

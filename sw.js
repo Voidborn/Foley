@@ -1,6 +1,6 @@
 // Keeps the app on the device so it opens without a connection.
 // Raise VERSION with every release, otherwise phones keep the old one.
-const VERSION = 'foley-1';
+const VERSION = 'foley-2';
 const FILES = ['./', 'app.css', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png', ...['500', '600', '700'].map(w => `fonts/barlow-semi-condensed-latin-${w}-normal.woff2`), ...['main', 'ui', 'model', 'store', 'audio', 'timeline', 'curve', 'zip', 'dsp', 'hits', 'worker', 'rec-worklet'].map(f => `js/${f}.js`)];
 self.addEventListener('install', e => e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' }))))));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(n => n.startsWith('foley-') && n !== VERSION).map(n => caches.delete(n)))).then(() => clients.claim())));
