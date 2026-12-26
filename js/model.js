@@ -40,12 +40,12 @@ const newFx = () => Object.entries(EFFECTS).map(([type, e]) => {
   return { type, on: false, p, auto: {} };
 });
 const base = () => ({ gain: 0, semis: 0, pitch: flatCurve(0), vol: flatCurve(1), fx: newFx() });
-export const newLayer = (clip, dur, o = {}) => ({ id: uid(), clip, dur, name: 'Layer', color: 0, start: 0, in: 0, out: dur, fadeIn: 0, fadeOut: 0, pan: 0, reverse: false, mute: false, solo: false, ...base(), ...o });
+export const newLayer = (clip, dur, o = {}) => ({ id: uid(), clip, dur, name: 'Layer', color: 0, start: 0, in: 0, out: dur, fadeIn: 0, fadeOut: 0, pan: 0, clean: 0, reverse: false, mute: false, solo: false, ...base(), ...o });
 export const newVariant = () => ({ id: uid(), layers: [], master: { ...base(), pan: 0, fadeIn: 0, fadeOut: 0, normalize: false } });
 export const newSound = name => ({ id: uid(), name, created: Date.now(), updated: Date.now(), variants: [newVariant()] });
 export function upgrade(s) { // sounds saved by an older version get the effects and settings added since
   for (const v of s.variants) for (const t of [v.master, ...v.layers]) {
-    t.pan ??= 0; const fresh = newFx();
+    t.pan ??= 0; if (t !== v.master) t.clean ??= 0; const fresh = newFx();
     for (const f of t.fx) { const n = fresh.find(x => x.type === f.type); if (n) f.p = { ...n.p, ...f.p }; f.auto ??= {}; }
     fresh.forEach((n, i) => { if (t.fx.some(f => f.type === n.type)) return; const before = i ? t.fx.findIndex(f => f.type === fresh[i - 1].type) : -1; t.fx.splice(before + 1, 0, n); });
   }

@@ -26,6 +26,8 @@ With every release, raise `VERSION` in `sw.js`. Phones then offer the new versio
 | --- | --- |
 | `js/dsp.js` | All sound processing, used by the preview, the export and the tests |
 | `js/worker.js` | Runs it off the main thread and caches finished layers |
+| `js/clean.js` | Noise removal |
+| `js/vendor/` | OGG Vorbis encoder, [wasm-media-encoders](https://github.com/arseneyr/wasm-media-encoders) 0.7.0 |
 | `js/hits.js` | Finds the separate hits in one take |
 | `js/audio.js`, `js/rec-worklet.js` | Playback, microphone, file import |
 | `js/model.js` | What a sound consists of, effect settings, presets, file names |

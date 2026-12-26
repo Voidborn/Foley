@@ -304,6 +304,13 @@ export function mixdown(parts, master) { // parts: [{chs, start}]
   return { chs: out, dry, pre: keep, reduced, peak: 20 * Math.log10(peakOf(out) + 1e-9) };
 }
 
+export function trimSilence(chs) { // starts right at the attack and ends with the sound
+  const thr = peakOf(chs) * 0.002, n = chs[0].length, on = i => chs.some(d => Math.abs(d[i]) > thr); if (thr < 1e-7) return chs;
+  let a = 0, b = n; while (a < n && !on(a)) a++; while (b > a + 1 && !on(b - 1)) b--;
+  a = Math.max(0, a - 48); b = Math.min(n, b + 480); const out = chs.map(d => d.slice(a, b)), m = b - a, fi = a ? Math.min(24, m) : 0, fo = Math.min(240, m >> 1);
+  for (const d of out) { for (let i = 0; i < fi; i++) d[i] *= i / fi; for (let i = 0; i < fo; i++) d[m - 1 - i] *= i / fo; }
+  return out;
+}
 export function resample(chs, from, to) {
   if (from === to) return chs;
   const r = from / to, n = Math.max(1, Math.round(chs[0].length / r));

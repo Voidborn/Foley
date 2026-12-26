@@ -6,17 +6,17 @@ function session(type) { try { if (navigator.audioSession) navigator.audioSessio
 // controls in the Dynamic Island and may pause the context whenever it likes. "playback" is also what
 // makes sound audible with the silent switch on. So the connection exists only while something plays:
 // opened inside the tap, closed shortly after the sound ends, never reused once iOS has touched it.
-let ctx = null, cur = null, idle = 0;
+let ctx = null, cur = null, idle = 0, opened = 0;
 export const output = { obeySwitch: false }; // true: no player controls, but the silent switch mutes the app
 function closeOut() { clearTimeout(idle); const c = ctx; ctx = null; if (c && c.state !== 'closed') { c.onstatechange = null; c.close().catch(() => {}); } session('auto'); }
 function openOut() {
   clearTimeout(idle); session(output.obeySwitch ? 'ambient' : 'playback');
-  const c = ctx = new AudioContext(); c.resume().catch(() => {});
+  const c = ctx = new AudioContext(); opened = performance.now(); c.resume().catch(() => {});
   let ran = c.state === 'running';
   c.onstatechange = () => { if (c.state === 'running') ran = true; else if (ran && ctx === c) { player.stop(); closeOut(); } }; // paused from outside, by a call, Siri or the player controls
   return c;
 }
-export function prime() { clearTimeout(idle); if (ctx && ctx.state === 'running') return; closeOut(); openOut(); } // call directly in the tap: iOS only allows sound that starts there
+export function prime() { clearTimeout(idle); if (ctx && (ctx.state === 'running' || performance.now() - opened < 500)) return; closeOut(); openOut(); } // call directly in the tap: iOS only allows sound that starts there
 async function running(c, ms) { for (const end = performance.now() + ms; c.state !== 'running' && performance.now() < end;) await wait(15); return c.state === 'running'; }
 function source(c, b, offset, loop, when = 0) {
   const buf = c.createBuffer(2, b.L.length, 48000); buf.copyToChannel(b.L, 0); buf.copyToChannel(b.R, 1);
@@ -49,6 +49,16 @@ export const player = {
   },
   setLoop(v) { if (cur) { const p = this.pos; cur.at = p; cur.t0 = cur.c.currentTime; cur.loop = cur.s.loop = v; } },
   stop(quiet) { if (!quiet) turn++; if (!cur) return; const o = cur; cur = null; drop(o); if (!quiet) { rest(); this.onend?.(); } }
+};
+export const pad = { // many short sounds on top of each other, as a game would play them
+  hit(b, rate = 1) {
+    const warm = ctx?.state === 'running'; prime(); const c = ctx, s = c.createBufferSource(), g = c.createGain();
+    if (!b.buf) { b.buf = c.createBuffer(2, b.L.length, 48000); b.buf.copyToChannel(b.L, 0); b.buf.copyToChannel(b.R, 1); }
+    s.buffer = b.buf; s.playbackRate.value = rate; g.gain.value = 0.9; s.connect(g).connect(c.destination); s.start(warm ? 0 : c.currentTime + 0.03);
+    clearTimeout(idle); idle = setTimeout(() => { if (!cur) closeOut(); }, 60000);
+  },
+  wake() { if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); }, // iOS allows sound on lifting the finger, not on touching
+  close() { player.stop(); closeOut(); }
 };
 document.addEventListener('visibilitychange', () => { if (document.hidden && ctx) { player.stop(); closeOut(); } });
 

@@ -1,17 +1,17 @@
 import { h, icon, btn, ibtn, slider, toggle, segment, sheet, menu, ask, toast, wave, fitCanvas, LEADER } from './ui.js';
 import { EFFECTS, CURVES, VARY, paramCurve, toPos, upgrade, clone, uid, newLayer, newVariant, newSound, copyVariant, vary, slug, fileName, db, semi, secs } from './model.js';
 import * as store from './store.js';
-import { player, record, measure, decode, example, output, prime } from './audio.js';
+import { player, record, measure, decode, example, output, pad, prime } from './audio.js';
 import { Timeline } from './timeline.js';
 import { curveEditor } from './curve.js';
 import { eqGraph } from './eq.js';
 import { zip, unzip } from './zip.js';
-import { wav, peaks } from './dsp.js';
+import { wav, peaks, trimSilence } from './dsp.js';
 import { findHits } from './hits.js';
 
 const app = document.getElementById('app');
 const S = { sounds: [], cur: null, vi: 0, sel: 'mix', tab: 'main', loop: false, cursor: 0, undo: [], redo: [] };
-const conf = (() => { let c = {}; try { c = JSON.parse(localStorage.foley || '{}'); } catch {} return { sr: 48000, depth: 16, mono: false, all: true, amount: 'medium', monitor: false, quiet: false, ...c }; })();
+const conf = (() => { let c = {}; try { c = JSON.parse(localStorage.foley || '{}'); } catch {} return { sr: 48000, format: c.depth === 24 ? 'wav24' : 'wav16', trim: true, mono: false, all: true, amount: 'medium', monitor: false, quiet: false, folder: '', folders: [], backupAt: 0, snooze: 0, padPitch: 0, padGap: 400, ...c }; })();
 output.obeySwitch = conf.quiet;
 const keep = () => { try { localStorage.foley = JSON.stringify(conf); } catch {} };
 const fail = e => { console.error(e); toast(e?.message || String(e)); };
@@ -46,14 +46,15 @@ const settled = () => busy ? new Promise(r => waiting.push(r)) : Promise.resolve
 /* ---------- editing, undo, saving ---------- */
 const snap = () => JSON.stringify({ name: S.cur.name, variants: S.cur.variants });
 let before = null, saveT;
-const flush = () => { clearTimeout(saveT); saveT = 0; if (S.cur) { S.cur.updated = Date.now(); return store.putSound(S.cur).catch(e => fail(new Error('Saving failed: ' + (e.message || 'storage is full')))); } };
+let dirty = false; // only real changes move a sound up the list and count for the backup reminder
+const flush = () => { clearTimeout(saveT); saveT = 0; if (S.cur) { if (dirty) S.cur.updated = Date.now(); dirty = false; return store.putSound(S.cur).catch(e => fail(new Error('Saving failed: ' + (e.message || 'storage is full')))); } };
 const g = {
   begin() { before ??= snap(); }, touch() { render(); tl?.draw(); },
-  end() { if (before && before !== snap()) { S.undo.push(before); if (S.undo.length > 100) S.undo.shift(); S.redo = []; clearTimeout(saveT); saveT = setTimeout(flush, 400); bar(); } before = null; }
+  end() { if (before && before !== snap()) { S.undo.push(before); if (S.undo.length > 100) S.undo.shift(); S.redo = []; dirty = true; clearTimeout(saveT); saveT = setTimeout(flush, 400); bar(); } before = null; }
 };
 const change = fn => { g.begin(); fn(); g.end(); fixSel(); parts(); render(); };
 const fixSel = () => { S.vi = Math.min(S.vi, S.cur.variants.length - 1); if (S.sel !== 'mix' && !V().layers.some(l => l.id === S.sel)) S.sel = V().layers[0]?.id || 'mix'; };
-function step(a, b) { if (!a.length) return; b.push(snap()); Object.assign(S.cur, JSON.parse(a.pop())); fixSel(); flush(); parts(); render(); }
+function step(a, b) { if (!a.length) return; b.push(snap()); Object.assign(S.cur, JSON.parse(a.pop())); dirty = true; fixSel(); flush(); parts(); render(); }
 addEventListener('visibilitychange', () => { if (document.hidden) { if (saveT) flush(); } });
 addEventListener('pagehide', () => { if (saveT) flush(); });
 
@@ -83,16 +84,40 @@ async function preview(s) {
 }
 const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches, iOS = /iPhone|iPad/.test(navigator.userAgent);
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const folders = () => [...new Set([...conf.folders, ...S.sounds.map(s => s.folder).filter(Boolean)])].sort((a, b) => a.localeCompare(b));
+const addFolder = n => { if (!conf.folders.includes(n)) conf.folders.push(n); keep(); };
+const inFolder = () => S.sounds.filter(s => !conf.folder || s.folder === conf.folder);
+const unsaved = () => S.sounds.filter(s => s.updated > conf.backupAt && s.variants.some(v => v.layers.length)).length;
+S.q = '';
 function list() {
-  S.cur = null; tl = insp = null; out = null; S.sounds.sort((a, b) => b.updated - a.updated);
-  app.className = 'list';
+  S.cur = null; tl = insp = null; out = null; S.sounds.sort((a, b) => b.updated - a.updated); if (conf.folder && !folders().includes(conf.folder)) conf.folder = '';
+  app.className = 'list'; const n = unsaved(), left = app.querySelector('.fold .vs')?.scrollLeft || 0, any = S.sounds.length > 0;
+  const chip = (v, label) => h('button', { type: 'button', class: conf.folder === v ? 'on' : '', 'aria-pressed': String(conf.folder === v), onclick: () => { conf.folder = v; keep(); player.stop(); list(); } }, label);
+  if (S.sounds.length <= 8) S.q = '';
   app.replaceChildren(
     h('header', {}, h('h1', {}, 'Foley'), ibtn('more', 'More', () => menu('Foley', [
-      S.sounds.length && ['Export all sounds', () => exportSheet(S.sounds)], S.sounds.length && ['Back up everything', backup], ['Restore a backup', () => pick('.zip,application/zip', false, f => restore(f[0]))], ['Add the example sound', addExample], ['Silent switch and player controls', soundSheet]]))),
+      any && ['Export all sounds', () => exportSheet(S.sounds)], any && ['Back up everything', backup], ['Restore a backup', () => pick('.zip,application/zip', false, f => restore(f[0]))], ['Add the example sound', addExample], ['Silent switch and player controls', soundSheet]]))),
     ...(standalone || !iOS ? [] : [h('aside', {}, h('b', {}, 'Add Foley to your Home Screen before you record.'), ' Tap Share in Safari, then “Add to Home Screen”. The Home Screen app has its own storage, so sounds made here in Safari won’t show up there.')]),
-    S.sounds.length ? h('ul', {}, S.sounds.map(row)) : h('div', { class: 'empty' }, h('p', {}, 'Make a sound effect from layers: record a few noises, line them up, bend them into shape.'), btn('Try the example sound', addExample)),
-    h('footer', {}, btn('New sound', () => ask('New sound', '', 'Create', n => { const s = newSound(n); S.sounds.push(s); store.putSound(s).catch(fail); store.persist(); openSound(s); }, `Sound ${S.sounds.length + 1}`), 'pri wide', 'plus')));
+    ...(n >= 5 && Date.now() - conf.snooze > 3 * 864e5 ? [h('aside', { class: 'remind' }, h('p', {}, h('b', {}, `${n} sounds have no backup yet.`), ' They exist only on this phone.'), h('div', { class: 'two' }, btn('Back up now', backup, 'pri'), btn('Remind me later', () => { conf.snooze = Date.now(); keep(); list(); })))] : []),
+    ...(any ? [h('nav', { class: 'fold', 'aria-label': 'Folders' }, h('div', { class: 'vs' }, chip('', 'All'), folders().map(f => chip(f, f))), ibtn('folder', 'New folder', newFolder), conf.folder && ibtn('more', `Options for ${conf.folder}`, folderMenu))] : []),
+    ...(S.sounds.length > 8 ? [h('input', { type: 'search', class: 'find', placeholder: 'Search', 'aria-label': 'Search sounds', value: S.q, autocomplete: 'off', enterkeyhint: 'search', oninput: e => { S.q = e.target.value; rows(); } })] : []),
+    any ? h('ul', { class: 'snds' }) : h('div', { class: 'empty' }, h('p', {}, 'Make a sound effect from layers: record a few noises, line them up, bend them into shape.'), btn('Try the example sound', addExample)),
+    h('footer', {}, btn('New sound', () => ask('New sound', '', 'Create', n => { const s = newSound(n); s.folder = conf.folder; S.sounds.push(s); store.putSound(s).catch(fail); store.persist(); openSound(s); }, `Sound ${S.sounds.length + 1}`), 'pri wide', 'plus')));
+  if (any) { app.querySelector('.fold .vs').scrollLeft = left; app.querySelector('.fold .on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); rows(); }
 }
+function rows() {
+  const q = S.q.trim().toLowerCase(), l = (q ? S.sounds : inFolder()).filter(s => !q || s.name.toLowerCase().includes(q)); // a search looks in every folder
+  app.querySelector('.snds').replaceChildren(...(l.length ? l.map(row) : [h('li', { class: 'none' }, q ? `No sound called “${S.q.trim()}”.` : 'This folder is empty. New sounds land here, or choose existing ones.', !q && btn('Choose sounds', chooseSounds))]));
+}
+const newFolder = () => ask('New folder', '', 'Create', n => { addFolder(n); conf.folder = n; keep(); list(); if (S.sounds.length) chooseSounds(); }, 'My game');
+const chooseSounds = () => { const f = conf.folder; sheet(`Sounds in ${f}`, () => [h('div', { class: 'pickl' }, S.sounds.map(s => toggle(s.name + (s.folder && s.folder !== f ? ` (now in ${s.folder})` : ''), () => s.folder === f, v => { s.folder = v ? f : ''; store.putSound(s).catch(fail); }))) ], { onclose: list }); };
+function folderMenu() {
+  const f = conf.folder, l = inFolder(), full = l.some(s => s.variants.some(v => v.layers.length));
+  const move = to => { for (const s of S.sounds) if (s.folder === f) { s.folder = to; store.putSound(s).catch(fail); } conf.folders = conf.folders.filter(x => x !== f); if (to) addFolder(to); conf.folder = to; keep(); list(); };
+  menu(f, [['Choose sounds', chooseSounds], full && ['Export this folder', () => exportSheet(l)], ['Rename', () => ask('Rename folder', f, 'Rename', move)], ['Delete folder, keep the sounds', () => { move(''); toast(`Deleted the folder ${f}`, 'Undo', () => { addFolder(f); for (const s of l) { s.folder = f; store.putSound(s).catch(fail); } conf.folder = f; keep(); list(); }); }, 'danger']]);
+}
+const moveSheet = s => menu(`Move ${s.name}`, [...folders().filter(f => f !== s.folder).map(f => [f, () => put(s, f)]), s.folder && ['No folder', () => put(s, '')], ['New folder…', () => ask('New folder', '', 'Create', n => { addFolder(n); put(s, n); }, 'My game')]]);
+const put = (s, f) => { s.folder = f; store.putSound(s).catch(fail); list(); toast(f ? `Moved to ${f}` : 'Moved out of the folder'); };
 const soundSheet = () => sheet('Silent switch', () => [segment('Silent switch', { false: 'Always play', true: 'Follow the switch' }, () => conf.quiet, v => { conf.quiet = output.obeySwitch = v === 'true'; keep(); player.stop(); }),
   h('p', {}, h('b', {}, 'Always play: '), 'sounds are audible in silent mode. iOS shows its music controls while a sound plays.'), h('p', {}, h('b', {}, 'Follow the switch: '), 'no music controls, but silent mode mutes Foley.')]);
 function row(s) {
@@ -103,7 +128,8 @@ function row(s) {
     ibtn('more', `More for ${s.name}`, () => soundMenu(s)));
 }
 const soundMenu = s => menu(s.name, [
-  ['Rename', () => ask('Rename sound', s.name, 'Rename', n => { s.name = n; store.putSound(s); list(); })],
+  ['Rename', () => ask('Rename sound', s.name, 'Rename', n => { s.name = n; s.updated = Date.now(); store.putSound(s); list(); })],
+  s.variants.some(v => v.layers.length) && ['Try it like in a game', () => padSheet(s)], ['Move to a folder', () => moveSheet(s)],
   ['Duplicate', () => { const c = clone(s); c.id = uid(); c.name = s.name + ' copy'; c.created = c.updated = Date.now(); c.variants = c.variants.map(copyVariant); S.sounds.push(c); store.putSound(c).catch(fail); list(); }],
   ['Export', () => exportSheet([s])],
   ['Delete', () => { S.sounds = S.sounds.filter(x => x !== s); store.delSound(s.id); list(); toast(`Deleted ${s.name}`, 'Undo', () => { S.sounds.push(s); store.putSound(s); list(); }); }, 'danger']]);
@@ -111,7 +137,7 @@ const soundMenu = s => menu(s.name, [
 /* ---------- editor ---------- */
 let el = {};
 function openSound(s) {
-  player.stop(); listNow = null; Object.assign(S, { cur: s, vi: 0, undo: [], redo: [], cursor: 0, tab: 'main', sel: s.variants[0].layers[0]?.id || 'mix' }); info = new Map(); out = null;
+  player.stop(); listNow = null; dirty = false; Object.assign(S, { cur: s, vi: 0, undo: [], redo: [], cursor: 0, tab: 'main', sel: s.variants[0].layers[0]?.id || 'mix' }); info = new Map(); out = null;
   tl = new Timeline({ hint: 'Tap the red button to record your first layer, or import a file.', variant: V, info: id => info.get(id), mix: () => out, sel: () => S.sel, cursor: at,
     select: (id, tap) => { if (S.sel === id) { if (tap) clipMenu(); return; } S.sel = id; inspector(); tl.draw(); },
     seek: t => { S.cursor = Math.min(t, tl.end()); if (player.playing) play(S.cursor); else tl.place(S.cursor); },
@@ -123,7 +149,7 @@ function openSound(s) {
 function parts() { if (!S.cur) return; bar(); variants(); inspector(); tl.draw(); }
 function bar() {
   if (!S.cur || !el.bar) return; const u = ibtn('undo', 'Undo', () => step(S.undo, S.redo)), r = ibtn('redo', 'Redo', () => step(S.redo, S.undo)); u.disabled = !S.undo.length; r.disabled = !S.redo.length;
-  el.bar.replaceChildren(ibtn('back', 'All sounds', async () => { player.stop(); await settled(); await flush(); list(); }), h('button', { type: 'button', class: 'title', 'aria-label': `Rename ${S.cur.name}`, onclick: () => ask('Rename sound', S.cur.name, 'Rename', n => change(() => { S.cur.name = n; })) }, S.cur.name), u, r, ibtn('share', 'Export', () => { flush(); exportSheet([S.cur], V()); }));
+  el.bar.replaceChildren(ibtn('back', 'All sounds', async () => { player.stop(); await settled(); await flush(); list(); }), h('button', { type: 'button', class: 'title', 'aria-label': `Rename ${S.cur.name}`, onclick: () => ask('Rename sound', S.cur.name, 'Rename', n => change(() => { S.cur.name = n; })) }, S.cur.name), u, r, ibtn('pad', 'Try it like in a game', () => padSheet(S.cur)), ibtn('share', 'Export', () => { flush(); exportSheet([S.cur], V()); }));
 }
 function goVar(i, sound = true) { if (sound && S.cur.variants[i]?.layers.length) prime(); const k = V()?.layers.findIndex(l => l.id === S.sel) ?? -1; S.vi = i; if (V().layers[k]) S.sel = V().layers[k].id; fixSel(); S.cursor = 0; out = null; parts(); render().then(() => sound && V().layers.length && play(0)); }
 function variants() {
@@ -151,7 +177,7 @@ function inspector() {
       body = [p('Volume', 'gain', -40, 24, 0, db), p('Pan', 'pan', -1, 1, 0, panText), flip('Bring the peak to −1 dB', 'normalize'), h('div', { class: 'two' }, p('Fade in', 'fadeIn', 0, 2, 0, secs), p('Fade out', 'fadeOut', 0, 2, 0, secs)), note]; }
     else {
       const nudge = d => { g.begin(); t.start = Math.max(0, t.start + d); g.touch(); g.end(); pos.textContent = 'Starts at ' + secs(t.start); }, pos = h('span', { class: 'pos' }, 'Starts at ' + secs(t.start)); insp = { draw() { pos.textContent = 'Starts at ' + secs(t.start); } };
-      body = [p('Volume', 'gain', -40, 36, 0, db), p('Pan', 'pan', -1, 1, 0, panText), h('div', { class: 'two' }, p('Fade in', 'fadeIn', 0, 2, 0, secs), p('Fade out', 'fadeOut', 0, 2, 0, secs)),
+      body = [p('Volume', 'gain', -40, 36, 0, db), p('Pan', 'pan', -1, 1, 0, panText), p('Noise removal', 'clean', 0, 1, 0, v => v ? Math.round(v * 100) + ' %' : 'Off'), h('div', { class: 'two' }, p('Fade in', 'fadeIn', 0, 2, 0, secs), p('Fade out', 'fadeOut', 0, 2, 0, secs)),
         h('div', { class: 'two' }, flip('Reverse', 'reverse'), flip('Solo', 'solo')), h('div', { class: 'nudge' }, btn('−10 ms', () => nudge(-0.01)), pos, btn('+10 ms', () => nudge(0.01))),
         h('div', { class: 'acts' }, btn('Record again', () => recordSheet(t)), btn('Split at hits', () => splitSheet(t)), btn('Copy', () => copyLayers([t])), btn('Cut', () => cutLayers([t])), btn('Duplicate', () => duplicate(t)),
           btn('Rename', () => ask('Rename layer', t.name, 'Rename', n => change(() => { T().name = n; }))), btn('Delete', () => removeLayer(t), 'danger'))];
@@ -300,11 +326,29 @@ function pick(accept, multiple, done) { const i = h('input', { type: 'file', acc
 async function importFiles(files) { for (const f of files) try { const r = await decode(f); if (r.ch[0].length > r.sr * 300) throw new Error(`${f.name} is longer than 5 minutes.`); await addClip(r, f.name.replace(/\.[^.]+$/, '').slice(0, 40)); } catch (e) { fail(e); } }
 async function addExample() {
   try {
-    const x = example(), s = newSound('Sword hit'), v = s.variants[0], add = async (c, o) => { const id = uid(); await store.putClip({ id, ...c }); const l = newLayer(id, c.ch[0].length / c.sr, o); v.layers.push(l); return l; };
+    const x = example(), s = Object.assign(newSound('Sword hit'), { folder: conf.folder }), v = s.variants[0], add = async (c, o) => { const id = uid(); await store.putClip({ id, ...c }); const l = newLayer(id, c.ch[0].length / c.sr, o); v.layers.push(l); return l; };
     await add(x.swish, { name: 'Swish', color: 0, gain: 2 }); const c = await add(x.clang, { name: 'Clang', color: 1, start: 0.2, gain: -4 }); await add(x.thud, { name: 'Thud', color: 2, start: 0.2 });
     const r = c.fx.find(f => f.type === 'reverb'); r.on = true; r.p.decay = 0.9; c.pitch = [{ x: 0, y: 2 }, { x: 0.1, y: 0 }, { x: 1, y: 0 }];
     S.sounds.push(s); await store.putSound(s); store.persist(); openSound(s);
   } catch (e) { fail(e); }
+}
+
+/* ---------- game preview ---------- */
+async function padSheet(s) { // random variants, overlapping, as an engine plays them
+  const vs = s.variants.map((v, i) => ({ v, i })).filter(x => x.v.layers.length); if (!vs.length) { toast('Record or import a layer first.'); return; }
+  player.stop(); prime(); let open = true, last = -1, timer = 0, on = false; const bank = [];
+  const num = h('b', {}, '…'), big = h('button', { type: 'button', class: 'pad', style: `background:${LEADER[(vs[0].v.layers[0].color) % 8]}`, disabled: true, 'aria-label': 'Play a random variant' }, num, h('span', {}, 'Preparing…'));
+  const hit = () => {
+    if (!bank.length) return; let k = Math.floor(Math.random() * bank.length); if (bank.length > 1 && k === last) k = (k + 1 + Math.floor(Math.random() * (bank.length - 1))) % bank.length; last = k; // never the same one twice in a row
+    pad.hit(bank[k], Math.pow(2, (Math.random() * 2 - 1) * conf.padPitch / 12)); num.textContent = bank[k].i + 1; big.classList.remove('hit'); void big.offsetWidth; big.classList.add('hit');
+  };
+  big.addEventListener('pointerdown', e => { e.preventDefault(); hit(); }); big.addEventListener('pointerup', () => pad.wake()); big.addEventListener('click', e => { pad.wake(); if (e.detail === 0) hit(); }); // detail 0: keyboard
+  const loop = () => { clearTimeout(timer); if (!on || !open) return; hit(); timer = setTimeout(loop, conf.padGap); }, g0 = { begin() {}, touch() {}, end: keep };
+  sheet(`${s.name} in the game`, () => [big,
+    slider({ n: 'Random pitch', min: 0, max: 4, def: 0, step: 0.1, fmt: v => v ? '±' + v.toFixed(1) + ' st' : 'Off' }, () => conf.padPitch, v => { conf.padPitch = v; }, g0),
+    toggle('Keep repeating', () => on, v => { on = v; loop(); }), slider({ n: 'Every', min: 60, max: 2000, def: 400, log: 1, fmt: v => Math.round(v) + ' ms' }, () => conf.padGap, v => { conf.padGap = v; }, g0),
+    vs.length === 1 && h('p', { class: 'note' }, 'There is only one variant, so every tap sounds the same. Add variants or some random pitch.')], { onclose: () => { open = false; clearTimeout(timer); pad.close(); } });
+  try { for (const x of vs) { const r = await job({ do: 'render', v: { ...x.v, layers: x.v.layers.map(l => ({ ...l, solo: false })) } }); if (!open) return; const [L, R] = trimSilence([r.L, r.R]); bank.push({ L, R, i: x.i }); if (bank.length === 1) { big.disabled = false; num.textContent = 'Tap'; } big.lastChild.textContent = plural(bank.length, 'variant') + ', in random order'; } } catch (e) { fail(e); }
 }
 
 /* ---------- export and backup ---------- */
@@ -315,26 +359,27 @@ async function send(files, title) { // share sheet if there is one, otherwise a 
 }
 function exportSheet(list, one, onlyOne) {
   player.stop(); if (one) conf.all = !onlyOne; let run = 0, files = [], packed = null;
-  sheet(list.length > 1 ? 'Export all sounds' : `Export ${list[0].name}`, () => {
+  sheet(list.length > 1 ? `Export ${list.length} sounds` : `Export ${list[0].name}`, () => {
     const st = h('p', { role: 'status' }), names = h('ul', { class: 'files' }), go = btn('Share', () => send(files), 'pri wide', 'share'), z = btn('Share as one ZIP', () => send([packed]), 'wide');
     async function make() {
       const me = ++run; files = []; go.disabled = z.disabled = true; names.replaceChildren(); keep();
-      const todo = [], used = new Set(); for (const s of list) { let base = s, k = 2; while (used.has(slug(base.name))) base = { ...s, name: `${s.name} ${k++}` }; used.add(slug(base.name)); s.variants.forEach((v, i) => { if (v.layers.length && (conf.all || !one || v === one)) todo.push([v, fileName(base, i) + '.wav']); }); }
+      const ext = conf.format === 'ogg' ? '.ogg' : '.wav', mime = conf.format === 'ogg' ? 'audio/ogg' : 'audio/wav', todo = [], used = new Set(), split = new Set(list.map(s => s.folder || '')).size > 1; for (const s of list) { let base = s, k = 2; while (used.has(slug(base.name))) base = { ...s, name: `${s.name} ${k++}` }; used.add(slug(base.name)); s.variants.forEach((v, i) => { if (v.layers.length && (conf.all || !one || v === one)) todo.push([v, fileName(base, i) + ext, split && s.folder ? slug(s.folder) + '/' : '']); }); }
       if (!todo.length) { st.textContent = 'There is nothing to export yet. Record or import a layer first.'; return; }
       const res = [], raw = [];
-      try { for (const [v, name] of todo) { st.textContent = `Preparing ${res.length + 1} of ${todo.length}…`; const r = await job({ do: 'export', v, sr: conf.sr, depth: conf.depth, mono: conf.mono }); if (me !== run) return; raw.push({ name, data: r.wav }); res.push(new File([r.wav], name, { type: 'audio/wav' })); names.append(h('li', {}, h('span', {}, name), mb(r.wav.byteLength))); } } catch (e) { fail(e); return; }
+      try { for (const [v, name, dir] of todo) { st.textContent = `Preparing ${res.length + 1} of ${todo.length}…`; const r = await job({ do: 'export', v, sr: conf.sr, format: conf.format, trim: conf.trim, mono: conf.mono }); if (me !== run) return; raw.push({ name: dir + name, data: r.data }); res.push(new File([r.data], name, { type: mime })); names.append(h('li', {}, h('span', {}, name), mb(r.data.byteLength))); } } catch (e) { fail(e); return; }
       files = res; if (raw.length > 1) packed = new File([zip(raw)], `${list.length > 1 ? 'foley_sounds' : slug(list[0].name)}.zip`, { type: 'application/zip' }); st.textContent = `${plural(res.length, 'file')} ready, ${mb(res.reduce((a, f) => a + f.size, 0))}.`; go.lastChild.textContent = `Share ${plural(res.length, 'file')}`; go.disabled = z.disabled = false; z.hidden = res.length < 2;
     }
     const set = (k, f = x => x) => [() => conf[k], v => { conf[k] = f(v); make(); }]; const bool = v => v === 'true'; setTimeout(make);
     return [one && one && list[0].variants.length > 1 && segment('Variants', { true: `All ${list[0].variants.length} variants`, false: `Only variant ${list[0].variants.indexOf(one) + 1}` }, ...set('all', bool)),
-      h('div', { class: 'two' }, segment('Sample rate', { 48000: '48 kHz', 44100: '44.1 kHz' }, ...set('sr', Number)), segment('Bit depth', { 16: '16 bit', 24: '24 bit' }, ...set('depth', Number))), segment('Channels', { false: 'Stereo', true: 'Mono' }, ...set('mono', bool)), names, st, go, z];
+      segment('Format', { wav16: 'WAV 16 bit', wav24: 'WAV 24 bit', ogg: 'OGG (small)' }, ...set('format')), h('div', { class: 'two' }, segment('Sample rate', { 48000: '48 kHz', 44100: '44.1 kHz' }, ...set('sr', Number)), segment('Channels', { false: 'Stereo', true: 'Mono' }, ...set('mono', bool))),
+      toggle('Cut silence at start and end', () => conf.trim, v => { conf.trim = v; make(); }), names, st, go, z];
   }, { onclose: () => { run++; } });
 }
 async function backup() {
-  let file = null; const st = h('p', { role: 'status' }, 'Collecting your sounds and recordings…'), go = btn('Share backup', () => send([file]), 'pri wide', 'share'); go.disabled = true;
+  let file = null; const began = Date.now(), st = h('p', { role: 'status' }, 'Collecting your sounds and recordings…'), go = btn('Share backup', async () => { if (await send([file])) { conf.backupAt = began; conf.snooze = 0; keep(); if (!S.cur) list(); } }, 'pri wide', 'share'); go.disabled = true;
   sheet('Back up everything', () => [h('p', {}, 'One ZIP with every sound, all settings and the original recordings. Keep it on Drive or your PC.'), st, go]);
   try {
-    const ids = [...new Set(S.sounds.flatMap(s => s.variants.flatMap(v => v.layers.map(l => l.clip))))], files = [{ name: 'foley.json', data: new TextEncoder().encode(JSON.stringify({ app: 'foley', version: 1, sounds: S.sounds })) }];
+    const ids = [...new Set(S.sounds.flatMap(s => s.variants.flatMap(v => v.layers.map(l => l.clip))))], files = [{ name: 'foley.json', data: new TextEncoder().encode(JSON.stringify({ app: 'foley', version: 1, folders: folders(), sounds: S.sounds })) }];
     for (const id of ids) { const c = await store.getClip(id); if (c) files.push({ name: `recordings/${id}.wav`, data: wav(c.ch, c.sr, 32) }); }
     const n = new Date(), day = [n.getFullYear(), n.getMonth() + 1, n.getDate()].map(x => String(x).padStart(2, '0')).join('-'); file = new File([zip(files)], `foley_backup_${day}.zip`, { type: 'application/zip' }); st.textContent = `${plural(S.sounds.length, 'sound')} and ${plural(files.length - 1, 'recording')}, ${mb(file.size)}.`; go.disabled = false;
   } catch (e) { st.textContent = 'The backup failed: ' + e.message; }
@@ -346,7 +391,7 @@ async function restore(f) {
     const data = JSON.parse(new TextDecoder().decode(j)), have = new Set(await store.clipIds()); let n = 0, same = 0;
     for (const [name, b] of z) { const m = name.match(/^recordings\/(.+)\.wav$/); if (m && !have.has(m[1])) await store.putClip({ id: m[1], ...readWav(b) }); }
     for (const s of data.sounds) { upgrade(s); const old = S.sounds.find(x => x.id === s.id); if (old && old.updated === s.updated) { same++; continue; } if (old) { s.id = uid(); s.name += ' (backup)'; } await store.putSound(s); S.sounds.push(s); n++; }
-    list(); toast(`Restored ${plural(n, 'sound')}.` + (same ? ` ${same} already here.` : ''));
+    for (const f of data.folders || []) addFolder(f); list(); toast(`Restored ${plural(n, 'sound')}.` + (same ? ` ${same} already here.` : ''));
   } catch (e) { fail(e); }
 }
 
@@ -359,4 +404,4 @@ async function restore(f) {
     reg?.addEventListener('updatefound', () => { const w = reg.installing; w.addEventListener('statechange', () => { if (w.state === 'installed' && had) toast('A new version is ready.', 'Reload', async () => { await flush(); navigator.serviceWorker.addEventListener('controllerchange', () => location.reload()); w.postMessage('go'); }, 0); }); });
   }
 })();
-if (/^(localhost|127\.)/.test(location.hostname)) window.__foley = { S, player, addClip, get out() { return out; }, get tl() { return tl; } }; // for the tests
+if (/^(localhost|127\.)/.test(location.hostname)) window.__foley = { S, conf, list, player, addClip, get out() { return out; }, get tl() { return tl; } }; // for the tests
