@@ -1,48 +1,67 @@
 // Playback, microphone and file import.
 const wait = ms => new Promise(r => setTimeout(r, ms));
-export function session(type) { try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {} } // "playback" also plays with the silent switch on
-let ctx = null, cur = null;
-async function wake(c) { if (c.state !== 'running') await Promise.race([c.resume().catch(() => {}), wait(500)]); return c.state === 'running'; }
-async function context() {
-  if (!ctx || ctx.state === 'closed') ctx = new AudioContext();
-  if (!await wake(ctx)) { ctx.close().catch(() => {}); ctx = new AudioContext(); await wake(ctx); } // after a phone call the old one can stay stuck
-  return ctx;
+function session(type) { try { if (navigator.audioSession) navigator.audioSession.type = type; } catch {} }
+
+// iOS treats a page with a running AudioContext and a "playback" session as a music player: it shows
+// controls in the Dynamic Island and may pause the context whenever it likes. "playback" is also what
+// makes sound audible with the silent switch on. So the connection exists only while something plays:
+// opened inside the tap, closed shortly after the sound ends, never reused once iOS has touched it.
+let ctx = null, cur = null, idle = 0;
+export const output = { obeySwitch: false }; // true: no player controls, but the silent switch mutes the app
+function closeOut() { clearTimeout(idle); const c = ctx; ctx = null; if (c && c.state !== 'closed') { c.onstatechange = null; c.close().catch(() => {}); } session('auto'); }
+function openOut() {
+  clearTimeout(idle); session(output.obeySwitch ? 'ambient' : 'playback');
+  const c = ctx = new AudioContext(); c.resume().catch(() => {});
+  let ran = c.state === 'running';
+  c.onstatechange = () => { if (c.state === 'running') ran = true; else if (ran && ctx === c) { player.stop(); closeOut(); } }; // paused from outside, by a call, Siri or the player controls
+  return c;
 }
-function source(c, b, offset, loop) {
+export function prime() { clearTimeout(idle); if (ctx && ctx.state === 'running') return; closeOut(); openOut(); } // call directly in the tap: iOS only allows sound that starts there
+async function running(c, ms) { for (const end = performance.now() + ms; c.state !== 'running' && performance.now() < end;) await wait(15); return c.state === 'running'; }
+function source(c, b, offset, loop, when = 0) {
   const buf = c.createBuffer(2, b.L.length, 48000); buf.copyToChannel(b.L, 0); buf.copyToChannel(b.R, 1);
   const s = c.createBufferSource(), g = c.createGain(); s.buffer = buf; s.loop = loop; s.connect(g).connect(c.destination);
-  s.start(0, Math.min(offset, buf.duration)); return { s, g, dur: buf.duration };
+  s.start(when, Math.min(offset, buf.duration)); return { s, g, dur: buf.duration };
 }
 function drop(p) { if (!p) return; p.s.onended = null; const t = p.c.currentTime; try { p.g.gain.setValueAtTime(1, t); p.g.gain.linearRampToValueAtTime(0, t + 0.012); p.s.stop(t + 0.015); } catch {} }
+const rest = () => { clearTimeout(idle); idle = setTimeout(() => { if (!cur) closeOut(); }, 1200); };
+let turn = 0;
 export const player = {
-  onend: null,
+  onend: null, onstuck: null,
   get playing() { return !!cur; },
-  get pos() { if (!cur) return 0; const t = cur.at + cur.c.currentTime - cur.t0; return cur.loop ? t % cur.dur : Math.min(t, cur.dur); },
-  async play(b, from = 0, loop = false) {
-    session('playback'); const c = await context(); this.stop(true); this._start(c, b, from, loop);
+  get pos() { if (!cur) return 0; const t = Math.max(cur.at, cur.at + cur.c.currentTime - cur.t0); return cur.loop ? t % cur.dur : Math.min(t, cur.dur); },
+  async play(b, from = 0, loop = false, again = false) {
+    const me = ++turn; prime(); let c = ctx;
+    if (!await running(c, 600)) { if (me !== turn) return; closeOut(); c = openOut(); await running(c, 600); }
+    if (me !== turn || ctx !== c) return; this.stop(true); clearTimeout(idle);
+    this._start(c, b, from, loop, c.currentTime + 0.04); // a little room, so the attack isn't lost while the speaker wakes up
+    const mine = cur; await wait(300); // iOS sometimes says "running" while the clock stands still
+    if (cur !== mine || c.currentTime > mine.t0) return;
+    this.stop(true); closeOut(); if (!again) return this.play(b, from, loop, true); this.onend?.(); this.onstuck?.();
   },
-  _start(c, b, at, loop) {
-    const n = source(c, b, at, loop); cur = { c, ...n, at, t0: c.currentTime, loop };
-    const me = cur; n.s.onended = () => { if (cur === me) { cur = null; this.onend?.(); } };
+  _start(c, b, at, loop, when = 0) {
+    const n = source(c, b, at, loop, when); cur = { c, ...n, at, t0: Math.max(when, c.currentTime), loop };
+    const me = cur; n.s.onended = () => { if (cur === me) { cur = null; rest(); this.onend?.(); } };
   },
   swap(b) { // new settings while playing: carry on from the same spot
     if (!cur) return; const { c, loop } = cur, p = this.pos, d = b.L.length / 48000, old = cur;
     if (p >= d && !loop) return; this._start(c, b, loop ? p % d : p, loop); drop(old);
   },
   setLoop(v) { if (cur) { const p = this.pos; cur.at = p; cur.t0 = cur.c.currentTime; cur.loop = cur.s.loop = v; } },
-  stop(quiet) { if (!cur) return; const o = cur; cur = null; drop(o); if (!quiet) this.onend?.(); }
+  stop(quiet) { if (!quiet) turn++; if (!cur) return; const o = cur; cur = null; drop(o); if (!quiet) { rest(); this.onend?.(); } }
 };
+document.addEventListener('visibilitychange', () => { if (document.hidden && ctx) { player.stop(); closeOut(); } });
 
 const MIC = { NotAllowedError: 'The microphone is blocked. Allow it for this site in the iPhone settings under Apps, Safari, Microphone, then try again.', NotFoundError: 'No microphone found.', NotReadableError: 'Another app is using the microphone. Close it and try again.' };
 export async function record({ monitor, onLevel }) {
-  player.stop(); if (ctx) { ctx.close().catch(() => {}); ctx = null; }
+  player.stop(); closeOut();
   if (!navigator.mediaDevices?.getUserMedia) throw new Error('Recording needs a secure (https) page.');
   session('play-and-record');
   let stream, c;
-  const end = () => { stream?.getTracks().forEach(t => t.stop()); c?.close().catch(() => {}); session('playback'); };
+  const end = () => { stream?.getTracks().forEach(t => t.stop()); c?.close().catch(() => {}); session('auto'); };
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-    c = new AudioContext(); await wake(c); await c.audioWorklet.addModule(new URL('./rec-worklet.js', import.meta.url));
+    c = new AudioContext(); c.resume().catch(() => {}); await running(c, 600); await c.audioWorklet.addModule(new URL('./rec-worklet.js', import.meta.url));
   } catch (e) { end(); throw new Error(MIC[e.name] || 'The microphone could not be started. ' + (e.message || '')); }
   const node = new AudioWorkletNode(c, 'rec', { numberOfInputs: 1, numberOfOutputs: 1 }), quiet = c.createGain(); quiet.gain.value = 0;
   const parts = []; let n = 0, first = null, t0 = 0, live = true;

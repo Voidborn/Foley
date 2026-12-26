@@ -1,7 +1,7 @@
 import { h, icon, btn, ibtn, slider, toggle, segment, sheet, menu, ask, toast, wave, fitCanvas, LEADER } from './ui.js';
 import { EFFECTS, VARY, clone, uid, newLayer, newVariant, newSound, copyVariant, vary, slug, fileName, db, semi, secs } from './model.js';
 import * as store from './store.js';
-import { player, record, measure, decode, example, session } from './audio.js';
+import { player, record, measure, decode, example, output, prime } from './audio.js';
 import { Timeline } from './timeline.js';
 import { curveEditor } from './curve.js';
 import { zip, unzip } from './zip.js';
@@ -10,7 +10,8 @@ import { findHits } from './hits.js';
 
 const app = document.getElementById('app');
 const S = { sounds: [], cur: null, vi: 0, sel: 'mix', tab: 'main', loop: false, cursor: 0, undo: [], redo: [] };
-const conf = (() => { let c = {}; try { c = JSON.parse(localStorage.foley || '{}'); } catch {} return { sr: 48000, depth: 16, mono: false, all: true, amount: 'medium', monitor: false, ...c }; })();
+const conf = (() => { let c = {}; try { c = JSON.parse(localStorage.foley || '{}'); } catch {} return { sr: 48000, depth: 16, mono: false, all: true, amount: 'medium', monitor: false, quiet: false, ...c }; })();
+output.obeySwitch = conf.quiet;
 const keep = () => { try { localStorage.foley = JSON.stringify(conf); } catch {} };
 const fail = e => { console.error(e); toast(e?.message || String(e)); };
 const V = () => S.cur.variants[S.vi], T = () => S.sel === 'mix' ? V().master : V().layers.find(l => l.id === S.sel);
@@ -61,9 +62,10 @@ const at = () => player.playing ? player.pos : S.cursor;
 function tick() { cancelAnimationFrame(raf); tl?.place(at()); if (player.playing) raf = requestAnimationFrame(tick); }
 async function play(from = S.cursor) {
   if (!V().layers.length) { toast('Record or import a layer first.'); return; }
-  await settled(); if (!out) return; if (from >= out.len - 0.01) from = 0;
-  try { await player.play(out, from, S.loop); } catch (e) { fail(e); } transport(); tick();
+  prime(); await settled(); if (!out) return; if (from >= out.len - 0.01) from = 0;
+  const p = player.play(out, from, S.loop).catch(fail); for (let i = 0; i < 90 && !player.playing; i++) await new Promise(q => setTimeout(q, 15)); transport(); tick(); await p; transport(); tick();
 }
+player.onstuck = () => toast('iOS is holding the sound back. Tap play once more.');
 player.onend = () => { transport(); tick(); listPlaying(null); };
 
 /* ---------- list of sounds ---------- */
@@ -73,7 +75,7 @@ const turn = new Map();
 async function preview(s) {
   if (listNow === s.id) { player.stop(); return; }
   const full = s.variants.filter(v => v.layers.length); if (!full.length) { toast('This sound has no layers yet.'); return; }
-  const k = (turn.get(s.id) ?? -1) + 1; turn.set(s.id, k); listPlaying(s.id);
+  const k = (turn.get(s.id) ?? -1) + 1; turn.set(s.id, k); listPlaying(s.id); prime();
   try { const r = await job({ do: 'render', v: full[k % full.length] }); if (listNow === s.id) await player.play(r); } catch (e) { listPlaying(null); fail(e); }
 }
 const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches, iOS = /iPhone|iPad/.test(navigator.userAgent);
@@ -83,11 +85,13 @@ function list() {
   app.className = 'list';
   app.replaceChildren(
     h('header', {}, h('h1', {}, 'Foley'), ibtn('more', 'More', () => menu('Foley', [
-      S.sounds.length && ['Export all sounds', () => exportSheet(S.sounds)], S.sounds.length && ['Back up everything', backup], ['Restore a backup', () => pick('.zip,application/zip', false, f => restore(f[0]))], ['Add the example sound', addExample]]))),
+      S.sounds.length && ['Export all sounds', () => exportSheet(S.sounds)], S.sounds.length && ['Back up everything', backup], ['Restore a backup', () => pick('.zip,application/zip', false, f => restore(f[0]))], ['Add the example sound', addExample], ['Silent switch and player controls', soundSheet]]))),
     ...(standalone || !iOS ? [] : [h('aside', {}, h('b', {}, 'Add Foley to your Home Screen before you record.'), ' Tap Share in Safari, then “Add to Home Screen”. The Home Screen app has its own storage, so sounds made here in Safari won’t show up there.')]),
     S.sounds.length ? h('ul', {}, S.sounds.map(row)) : h('div', { class: 'empty' }, h('p', {}, 'Make a sound effect from layers: record a few noises, line them up, bend them into shape.'), btn('Try the example sound', addExample)),
     h('footer', {}, btn('New sound', () => ask('New sound', '', 'Create', n => { const s = newSound(n); S.sounds.push(s); store.putSound(s).catch(fail); store.persist(); openSound(s); }, `Sound ${S.sounds.length + 1}`), 'pri wide', 'plus')));
 }
+const soundSheet = () => sheet('Silent switch', () => [segment('Silent switch', { false: 'Always play', true: 'Follow the switch' }, () => conf.quiet, v => { conf.quiet = output.obeySwitch = v === 'true'; keep(); player.stop(); }),
+  h('p', {}, h('b', {}, 'Always play: '), 'sounds are audible in silent mode. iOS shows its music controls while a sound plays.'), h('p', {}, h('b', {}, 'Follow the switch: '), 'no music controls, but silent mode mutes Foley.')]);
 function row(s) {
   const c = LEADER[(s.variants[0].layers[0]?.color ?? 0) % 8], cv = h('canvas'), n = s.variants.length;
   requestAnimationFrame(() => { const w = cv.parentNode.clientWidth, x = fitCanvas(cv, w, 34); x.fillStyle = '#16201d'; const t = s.thumb || []; wave(x, Float32Array.from(t.flatMap(v => [-v, v])), 12, w - 12, 17, 13); });
@@ -118,7 +122,7 @@ function bar() {
   if (!S.cur || !el.bar) return; const u = ibtn('undo', 'Undo', () => step(S.undo, S.redo)), r = ibtn('redo', 'Redo', () => step(S.redo, S.undo)); u.disabled = !S.undo.length; r.disabled = !S.redo.length;
   el.bar.replaceChildren(ibtn('back', 'All sounds', async () => { player.stop(); await settled(); await flush(); list(); }), h('button', { type: 'button', class: 'title', 'aria-label': `Rename ${S.cur.name}`, onclick: () => ask('Rename sound', S.cur.name, 'Rename', n => change(() => { S.cur.name = n; })) }, S.cur.name), u, r, ibtn('share', 'Export', () => { flush(); exportSheet([S.cur], V()); }));
 }
-function goVar(i, sound = true) { const k = V()?.layers.findIndex(l => l.id === S.sel) ?? -1; S.vi = i; if (V().layers[k]) S.sel = V().layers[k].id; fixSel(); S.cursor = 0; out = null; parts(); render().then(() => sound && V().layers.length && play(0)); }
+function goVar(i, sound = true) { if (sound && S.cur.variants[i]?.layers.length) prime(); const k = V()?.layers.findIndex(l => l.id === S.sel) ?? -1; S.vi = i; if (V().layers[k]) S.sel = V().layers[k].id; fixSel(); S.cursor = 0; out = null; parts(); render().then(() => sound && V().layers.length && play(0)); }
 function variants() {
   el.vars.replaceChildren(...S.cur.variants.map((v, i) => h('button', { type: 'button', class: i === S.vi ? 'on' : '', 'aria-pressed': String(i === S.vi), 'aria-label': `Variant ${i + 1}`, onclick: () => goVar(i) }, String(i + 1))),
     h('button', { type: 'button', class: 'add', onclick: varSheet }, icon('plus'), 'Variant'), h('button', { type: 'button', class: 'add', 'aria-label': 'Variant options', onclick: () => menu(`Variant ${S.vi + 1}`, [
@@ -196,7 +200,7 @@ function recordSheet(redo) {
   const d = sheet(redo ? `Record ${redo.name} again` : 'Recording', () => [h('div', { class: 'meter' }, cv), time, msg, stop, btn('Discard', () => done(false)),
     others.length > 0 && toggle('Hear the other layers (needs headphones)', () => conf.monitor, v => { conf.monitor = v; keep(); start(); })], { locked: true });
   async function done(save) {
-    if (off) return; off = true; const r = rec?.stop(); d.close(); if (!save || !r || r.ch[0].length < 480) return;
+    if (off) return; off = true; const r = rec?.stop(); d.close(); if (!save || !r || r.ch[0].length < 480) return; prime();
     const m = r.offset ? measure(r.ch, r.sr) : null;
     try { await addClip(r, nLayer(), { redo, start: m ? Math.max(0, r.offset + m.in) : 0 }); play(0); const l = redo ? T() : V().layers.at(-1), k = findHits(r.ch, r.sr, l.in, l.out).length; if (k > 1) toast(`${k} hits in this take.`, 'Split', () => { player.stop(); const q = V()?.layers.find(x => x.id === l.id); if (q) splitSheet(q); }, 9000); } catch (e) { fail(new Error('This take could not be saved: ' + (e.message || 'storage is full'))); }
   }
@@ -290,7 +294,6 @@ async function restore(f) {
 
 /* ---------- start ---------- */
 (async () => {
-  session('playback');
   try { S.sounds = await store.sounds(); store.sweep(S.sounds).catch(() => {}); } catch (e) { fail(new Error('This browser does not let Foley store sounds. Private mode is a common reason.')); }
   list();
   if ('serviceWorker' in navigator) {

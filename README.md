@@ -10,6 +10,10 @@ Record, layer and shape sound effects on an iPhone. A web app with no build step
 
 iOS can delete website data if the Home Screen app is removed. Use **Back up everything** in the ••• menu now and then.
 
+## Sound on the iPhone
+
+Safari mutes web apps in silent mode unless they act like a music player, and then iOS shows its music controls. Foley opens the sound connection only while something plays. The ••• menu has a switch for people who would rather follow silent mode.
+
 ## Publish
 
 Settings → Pages → Deploy from a branch → `main`, folder `/ (root)`.
