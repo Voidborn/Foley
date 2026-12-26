@@ -127,11 +127,12 @@ function bar() {
 }
 function goVar(i, sound = true) { if (sound && S.cur.variants[i]?.layers.length) prime(); const k = V()?.layers.findIndex(l => l.id === S.sel) ?? -1; S.vi = i; if (V().layers[k]) S.sel = V().layers[k].id; fixSel(); S.cursor = 0; out = null; parts(); render().then(() => sound && V().layers.length && play(0)); }
 function variants() {
-  el.vars.replaceChildren(...S.cur.variants.map((v, i) => h('button', { type: 'button', class: i === S.vi ? 'on' : '', 'aria-pressed': String(i === S.vi), 'aria-label': `Variant ${i + 1}`, onclick: () => goVar(i) }, String(i + 1))),
-    h('button', { type: 'button', class: 'add', onclick: varSheet }, icon('plus'), 'Variant'), h('button', { type: 'button', class: 'add', 'aria-label': 'Variant options', onclick: () => menu(`Variant ${S.vi + 1}`, [
+  const many = S.cur.variants.length > 3, left = el.vars.firstChild?.scrollLeft || 0;
+  el.vars.replaceChildren(h('div', { class: 'vs' }, S.cur.variants.map((v, i) => h('button', { type: 'button', class: i === S.vi ? 'on' : '', 'aria-pressed': String(i === S.vi), 'aria-label': `Variant ${i + 1}`, onclick: () => goVar(i) }, String(i + 1)))),
+    h('button', { type: 'button', class: 'add', 'aria-label': many && 'Add variants', onclick: varSheet }, icon('plus'), !many && 'Variant'), h('button', { type: 'button', class: 'add', 'aria-label': 'Variant options', onclick: () => menu(`Variant ${S.vi + 1}`, [
       ['Export this variant', () => exportSheet([S.cur], V(), true)], S.vi > 0 && ['Move left', () => { change(() => { const a = S.cur.variants; [a[S.vi - 1], a[S.vi]] = [a[S.vi], a[S.vi - 1]]; S.vi--; }); }],
       ['Clear this variant', () => change(() => { S.cur.variants[S.vi] = newVariant(); })], S.cur.variants.length > 1 && ['Delete this variant', () => { player.stop(); change(() => { S.cur.variants.splice(S.vi, 1); }); toast('Variant deleted', 'Undo', undoHere()); }, 'danger']]) }, icon('more')));
-  el.vars.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  el.vars.firstChild.scrollLeft = left; el.vars.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 const varSheet = () => sheet('Add variants', close => {
   const has = V().layers.length > 0, add = l => { change(() => { S.cur.variants.push(...l); }); goVar(S.cur.variants.length - l.length); close(); };
