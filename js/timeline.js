@@ -91,7 +91,7 @@ export class Timeline {
   }
   up(e) {
     if (!this.ptr.delete(e.pointerId)) return; const g = this.g; if (this.ptr.size) { this.g = g?.k === 'pinch' ? { k: 'none' } : g; return; } this.g = null; this.guide = null;
-    if (g?.k === 'clip') { if (g.moved) this.o.end(); else if (e.type === 'pointerup') this.o.select(g.l.id); } else if (g?.k === 'mix' && !g.moved && e.type === 'pointerup') this.o.select('mix');
+    if (g?.k === 'clip') { if (g.moved) this.o.end(); else if (e.type === 'pointerup') this.o.select(g.l.id, true); } else if (g?.k === 'mix' && !g.moved && e.type === 'pointerup') this.o.select('mix', true);
     this.draw();
   }
 }

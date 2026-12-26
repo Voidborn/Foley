@@ -57,6 +57,8 @@ function step(a, b) { if (!a.length) return; b.push(snap()); Object.assign(S.cur
 addEventListener('visibilitychange', () => { if (document.hidden) { if (saveT) flush(); } });
 addEventListener('pagehide', () => { if (saveT) flush(); });
 
+const undoHere = () => { const s = S.cur; return () => { if (S.cur === s) { player.stop(); step(S.undo, S.redo); } }; }; // for messages: never undo in another sound
+
 /* ---------- playing ---------- */
 let raf = 0;
 const at = () => player.playing ? player.pos : S.cursor;
@@ -111,7 +113,7 @@ let el = {};
 function openSound(s) {
   player.stop(); listNow = null; Object.assign(S, { cur: s, vi: 0, undo: [], redo: [], cursor: 0, tab: 'main', sel: s.variants[0].layers[0]?.id || 'mix' }); info = new Map(); out = null;
   tl = new Timeline({ hint: 'Tap the red button to record your first layer, or import a file.', variant: V, info: id => info.get(id), mix: () => out, sel: () => S.sel, cursor: at,
-    select: id => { if (S.sel === id) return; S.sel = id; inspector(); tl.draw(); },
+    select: (id, tap) => { if (S.sel === id) { if (tap) clipMenu(); return; } S.sel = id; inspector(); tl.draw(); },
     seek: t => { S.cursor = Math.min(t, tl.end()); if (player.playing) play(S.cursor); else tl.place(S.cursor); },
     begin: g.begin, touch: g.touch, end: () => { g.end(); },
     muteButton: l => ibtn(l.mute ? 'off' : 'on', (l.mute ? 'Unmute ' : 'Mute ') + l.name, () => change(() => { l.mute = !l.mute; }), l.mute ? 'dim' : '') });
@@ -128,7 +130,7 @@ function variants() {
   el.vars.replaceChildren(...S.cur.variants.map((v, i) => h('button', { type: 'button', class: i === S.vi ? 'on' : '', 'aria-pressed': String(i === S.vi), 'aria-label': `Variant ${i + 1}`, onclick: () => goVar(i) }, String(i + 1))),
     h('button', { type: 'button', class: 'add', onclick: varSheet }, icon('plus'), 'Variant'), h('button', { type: 'button', class: 'add', 'aria-label': 'Variant options', onclick: () => menu(`Variant ${S.vi + 1}`, [
       ['Export this variant', () => exportSheet([S.cur], V(), true)], S.vi > 0 && ['Move left', () => { change(() => { const a = S.cur.variants; [a[S.vi - 1], a[S.vi]] = [a[S.vi], a[S.vi - 1]]; S.vi--; }); }],
-      ['Clear this variant', () => change(() => { S.cur.variants[S.vi] = newVariant(); })], S.cur.variants.length > 1 && ['Delete this variant', () => { player.stop(); change(() => { S.cur.variants.splice(S.vi, 1); }); toast('Variant deleted', 'Undo', () => step(S.undo, S.redo)); }, 'danger']]) }, icon('more')));
+      ['Clear this variant', () => change(() => { S.cur.variants[S.vi] = newVariant(); })], S.cur.variants.length > 1 && ['Delete this variant', () => { player.stop(); change(() => { S.cur.variants.splice(S.vi, 1); }); toast('Variant deleted', 'Undo', undoHere()); }, 'danger']]) }, icon('more')));
   el.vars.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 const varSheet = () => sheet('Add variants', close => {
@@ -150,8 +152,8 @@ function inspector() {
       const nudge = d => { g.begin(); t.start = Math.max(0, t.start + d); g.touch(); g.end(); pos.textContent = 'Starts at ' + secs(t.start); }, pos = h('span', { class: 'pos' }, 'Starts at ' + secs(t.start)); insp = { draw() { pos.textContent = 'Starts at ' + secs(t.start); } };
       body = [p('Volume', 'gain', -40, 36, 0, db), p('Pan', 'pan', -1, 1, 0, panText), h('div', { class: 'two' }, p('Fade in', 'fadeIn', 0, 2, 0, secs), p('Fade out', 'fadeOut', 0, 2, 0, secs)),
         h('div', { class: 'two' }, flip('Reverse', 'reverse'), flip('Solo', 'solo')), h('div', { class: 'nudge' }, btn('−10 ms', () => nudge(-0.01)), pos, btn('+10 ms', () => nudge(0.01))),
-        h('div', { class: 'acts' }, btn('Record again', () => recordSheet(t)), btn('Split at hits', () => splitSheet(t)), btn('Duplicate', () => change(() => { const c = clone(t); c.id = uid(); c.color = nextColor(); V().layers.splice(V().layers.indexOf(t) + 1, 0, c); S.sel = c.id; })),
-          btn('Rename', () => ask('Rename layer', t.name, 'Rename', n => change(() => { T().name = n; }))), btn('Delete', () => { change(() => { const a = V().layers; a.splice(a.indexOf(t), 1); S.sel = a.length ? a[Math.max(0, a.length - 1)].id : 'mix'; }); toast(`Deleted ${t.name}`, 'Undo', () => step(S.undo, S.redo)); }, 'danger'))];
+        h('div', { class: 'acts' }, btn('Record again', () => recordSheet(t)), btn('Split at hits', () => splitSheet(t)), btn('Copy', () => copyLayers([t])), btn('Cut', () => cutLayers([t])), btn('Duplicate', () => duplicate(t)),
+          btn('Rename', () => ask('Rename layer', t.name, 'Rename', n => change(() => { T().name = n; }))), btn('Delete', () => removeLayer(t), 'danger'))];
     }
   } else if (S.tab === 'pitch') { insp = curveEditor(CURVES.pitch, 'Pitch', () => t.pitch, v => { t.pitch = v; }, src, g, col); body = [p('Pitch', 'semis', -24, 24, 0, semi, { step: 0.1 }), insp.el, h('p', { class: 'note' }, 'Works like tape: higher is also shorter.')]; }
   else if (S.tab === 'vol') { insp = curveEditor(CURVES.vol, 'Volume', () => t.vol, v => { t.vol = v; }, src, g, col); body = [insp.el]; }
@@ -185,7 +187,34 @@ function transport() {
   if (!S.cur) return; const p = player.playing;
   el.foot.replaceChildren(ibtn('import', 'Import audio files', () => pick('audio/*,.wav,.mp3,.m4a,.aac,.aif,.aiff,.caf,.flac', true, importFiles)), ibtn('loop', 'Loop', () => { S.loop = !S.loop; player.setLoop(S.loop); transport(); }, S.loop ? 'act' : ''),
     ibtn(p ? 'stop' : 'play', p ? 'Stop' : 'Play', () => p ? player.stop() : play(), 'main'), h('button', { type: 'button', class: 'recb', 'aria-label': 'Record a layer', onclick: () => recordSheet() }, h('i'), 'Record'));
+  if (board.length) el.foot.insertBefore(h('button', { type: 'button', class: 'ib paste', 'aria-label': `Paste ${boardName()}`, onclick: pasteLayers }, icon('paste'), h('span', {}, 'Paste')), el.foot.children[2]);
+  el.foot.classList.toggle('four', board.length > 0);
 }
+
+/* ---------- copy, cut, paste: works across variants and sounds, and survives closing the app ---------- */
+let board = (() => { try { const v = newVariant(); v.layers = JSON.parse(localStorage.foley_clipboard || '[]'); return upgrade({ variants: [v] }).variants[0].layers; } catch { return []; } })();
+const setBoard = l => { board = l; try { localStorage.foley_clipboard = JSON.stringify(l); } catch {} transport(); };
+const boardName = () => board.length === 1 ? board[0].name : plural(board.length, 'layer');
+const listed = l => l.length === 1 ? l[0].name : plural(l.length, 'layer');
+function copyLayers(l, word = 'Copied') { if (!l.length) return; setBoard(clone(l)); toast(`${word} ${listed(l)}. Open another variant or sound and tap Paste.`, word === 'Cut' ? 'Undo' : null, undoHere()); }
+function cutLayers(l) { if (!l.length) return; const ids = l.map(x => x.id), copy = clone(l); change(() => { V().layers = V().layers.filter(x => !ids.includes(x.id)); S.sel = V().layers.at(-1)?.id || 'mix'; }); if (!V().layers.length) player.stop(); copyLayers(copy, 'Cut'); }
+async function pasteLayers() {
+  const v = V(), have = new Set(await store.clipIds()), good = board.filter(l => have.has(l.clip)); if (!S.cur || V() !== v) return;
+  if (!good.length) { setBoard([]); toast('The copied recording no longer exists.'); return; }
+  change(() => { for (const l of good) { const c = { ...clone(l), id: uid(), solo: false }; if (v.layers.some(x => x.color === c.color)) c.color = nextColor(); v.layers.push(c); S.sel = c.id; } S.tab = 'main'; });
+  tl.scroll.scrollTop = 1e6; toast(`Pasted ${listed(good)}`, 'Undo', undoHere());
+}
+const duplicate = t => change(() => { const c = clone(t); c.id = uid(); c.color = nextColor(); V().layers.splice(V().layers.indexOf(t) + 1, 0, c); S.sel = c.id; });
+const removeLayer = t => { change(() => { const a = V().layers; a.splice(a.indexOf(t), 1); S.sel = a.at(-1)?.id || 'mix'; }); toast(`Deleted ${t.name}`, 'Undo', undoHere()); };
+function clipMenu() { // tapping the selected strip once more
+  const t = T(), all = V().layers, paste = board.length > 0 && [`Paste ${boardName()}`, pasteLayers];
+  if (S.sel === 'mix') { if (all.length || paste) menu('All layers', [all.length > 0 && ['Copy all layers', () => copyLayers(all)], all.length > 0 && ['Cut all layers', () => cutLayers(all)], paste]); return; }
+  menu(t.name, [['Copy', () => copyLayers([t])], ['Cut', () => cutLayers([t])], paste, ['Duplicate', () => duplicate(t)], ['Split at hits', () => splitSheet(t)], ['Delete', () => removeLayer(t), 'danger']]);
+}
+addEventListener('keydown', e => {
+  if (!(e.metaKey || e.ctrlKey) || !S.cur || e.target.closest('input') || document.querySelector('dialog[open]')) return; const k = e.key.toLowerCase(), l = S.sel === 'mix' ? V().layers : [T()];
+  if (k === 'c') copyLayers(l); else if (k === 'x') cutLayers(l); else if (k === 'v') { if (board.length) pasteLayers(); } else if (k === 'z') e.shiftKey ? step(S.redo, S.undo) : step(S.undo, S.redo); else return; e.preventDefault();
+});
 addEventListener('keydown', e => { if (e.code === 'Space' && S.cur && !e.target.closest('input,button,dialog')) { e.preventDefault(); player.playing ? player.stop() : play(); } });
 addEventListener('recolor', () => { tl?.draw(); insp?.draw?.(); });
 
@@ -259,7 +288,7 @@ async function splitSheet(l) { // one take with several hits -> one variant per 
   const go = btn('Make variants', () => {
     hush(); const use = hits.filter(x => x.on), v = V(), id = l.id, from = S.vi;
     const made = use.map((x, i) => { const c = i ? copyVariant(v) : clone(v), q = c.layers[v.layers.findIndex(y => y.id === id)]; cut(q, x); return c; });
-    d.close(); change(() => { S.cur.variants.splice(from, 1, ...made); }); goVar(from); toast(`Made ${made.length} variants.`, 'Undo', () => { player.stop(); step(S.undo, S.redo); });
+    d.close(); change(() => { S.cur.variants.splice(from, 1, ...made); }); goVar(from); toast(`Made ${made.length} variants.`, 'Undo', undoHere());
   }, 'pri wide');
   const g0 = { begin() {}, touch: () => find(), end() {} };
   const d = sheet(`Split ${l.name}`, () => [h('p', {}, V().layers.length > 1 ? 'Every hit becomes its own variant. The other layers and all effects are copied along.' : 'Every hit becomes its own variant, with the same effects.'), h('div', { class: 'split' }, cv), st, h('div', { class: 'two' }, all, skip),
@@ -322,7 +351,7 @@ async function restore(f) {
 
 /* ---------- start ---------- */
 (async () => {
-  try { S.sounds = (await store.sounds()).map(upgrade); store.sweep(S.sounds).catch(() => {}); } catch (e) { fail(new Error('This browser does not let Foley store sounds. Private mode is a common reason.')); }
+  try { S.sounds = (await store.sounds()).map(upgrade); store.sweep(S.sounds, board).catch(() => {}); } catch (e) { fail(new Error('This browser does not let Foley store sounds. Private mode is a common reason.')); }
   list();
   if ('serviceWorker' in navigator) {
     const had = !!navigator.serviceWorker.controller, reg = await navigator.serviceWorker.register('./sw.js').catch(() => null);

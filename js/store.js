@@ -16,8 +16,8 @@ export const getClip = id => tx('clips', 'readonly', o => o.get(id));
 export const putClip = c => tx('clips', 'readwrite', o => o.put(c)); // {id, sr, ch: [Float32Array]}
 export const clipIds = () => tx('clips', 'readonly', o => o.getAllKeys());
 export const delClip = id => tx('clips', 'readwrite', o => o.delete(id));
-export async function sweep(list) { // recordings no sound uses any more
-  const used = new Set(list.flatMap(s => s.variants.flatMap(v => v.layers.map(l => l.clip))));
+export async function sweep(list, copied = []) { // recordings that no sound and no copied layer uses any more
+  const used = new Set(list.flatMap(s => s.variants.flatMap(v => v.layers.map(l => l.clip)))); for (const l of copied) used.add(l.clip);
   for (const id of await clipIds()) if (!used.has(id)) await delClip(id);
 }
 export const persist = () => navigator.storage?.persist?.().catch(() => false);

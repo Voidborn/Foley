@@ -13,7 +13,7 @@ const I = {
   share: '<path d="M12 15V3M8 7l4-4 4 4M6 11H5v10h14V11h-1"/>', more: '<g fill="currentColor" stroke="none"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></g>',
   play: '<path d="M7 4l13 8-13 8z" fill="currentColor"/>', stop: '<rect x="6" y="6" width="12" height="12" fill="currentColor"/>', loop: '<path d="M17 3l3 3-3 3M4 11V9a3 3 0 013-3h13M7 21l-3-3 3-3M20 13v2a3 3 0 01-3 3H4"/>',
   import: '<path d="M12 3v12M8 11l4 4 4-4M4 17v4h16v-4"/>', plus: '<path d="M12 5v14M5 12h14"/>', on: '<path d="M4 9v6h4l5 4V5L8 9zM16.5 9a4 4 0 010 6M19 6.5a8 8 0 010 11"/>', off: '<path d="M4 9v6h4l5 4V5L8 9zM17 9.5l5 5M22 9.5l-5 5"/>',
-  curve: '<path d="M4 18C9 18 9 6 14 6"/><circle cx="4" cy="18" r="1.8" fill="currentColor"/><circle cx="14" cy="6" r="1.8" fill="currentColor"/><path d="M14 6l6 5"/><circle cx="20" cy="11" r="1.8" fill="currentColor"/>', down: '<path d="M6 9l6 6 6-6"/>', close: '<path d="M6 6l12 12M18 6L6 18"/>'
+  paste: '<path d="M9 5H6v16h12V5h-3"/><path d="M9 3h6v4H9z"/>', curve: '<path d="M4 18C9 18 9 6 14 6"/><circle cx="4" cy="18" r="1.8" fill="currentColor"/><circle cx="14" cy="6" r="1.8" fill="currentColor"/><path d="M14 6l6 5"/><circle cx="20" cy="11" r="1.8" fill="currentColor"/>', down: '<path d="M6 9l6 6 6-6"/>', close: '<path d="M6 6l12 12M18 6L6 18"/>'
 };
 export const icon = n => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true'); s.innerHTML = I[n]; return s; };
 export const btn = (label, on, cls = '', ic) => h('button', { type: 'button', class: 'btn ' + cls, onclick: on }, ic && icon(ic), label);
