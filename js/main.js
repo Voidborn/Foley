@@ -1,9 +1,10 @@
 import { h, icon, btn, ibtn, slider, toggle, segment, sheet, menu, ask, toast, wave, fitCanvas, LEADER } from './ui.js';
-import { EFFECTS, VARY, clone, uid, newLayer, newVariant, newSound, copyVariant, vary, slug, fileName, db, semi, secs } from './model.js';
+import { EFFECTS, CURVES, VARY, paramCurve, toPos, upgrade, clone, uid, newLayer, newVariant, newSound, copyVariant, vary, slug, fileName, db, semi, secs } from './model.js';
 import * as store from './store.js';
 import { player, record, measure, decode, example, output, prime } from './audio.js';
 import { Timeline } from './timeline.js';
 import { curveEditor } from './curve.js';
+import { eqGraph } from './eq.js';
 import { zip, unzip } from './zip.js';
 import { wav, peaks } from './dsp.js';
 import { findHits } from './hits.js';
@@ -33,7 +34,7 @@ async function render() {
       want = false; const v = clone(V()), snd = S.cur, r = await job({ do: 'render', v });
       if (S.cur !== snd || V()?.id !== v.id) { if (S.cur) want = true; continue; }
       info = new Map(r.info.map(i => { const l = v.layers.find(x => x.id === i.id); return [i.id, { ...i, span: l.out - l.in }]; }));
-      out = { L: r.L, R: r.R, len: v.layers.length ? r.L.length / 48000 : 0, pk: r.pk, src: r.src, reduced: r.reduced, peak: r.peak };
+      out = { L: r.L, R: r.R, len: v.layers.length ? r.L.length / 48000 : 0, pk: r.pk, src: r.src, reduced: r.reduced, peak: r.peak, dry: r.dry };
       snd.thumb = Array.from({ length: 64 }, (_, i) => { let m = 0; const n = r.pk.length, a = Math.floor(i * n / 64); for (let k = a; k < Math.max(a + 2, (i + 1) * n / 64); k++) m = Math.max(m, Math.abs(r.pk[k] || 0)); return +m.toFixed(3); }); snd.len = out.len;
       if (player.playing) player.swap(out);
       tl?.draw(); insp?.draw?.();
@@ -152,9 +153,9 @@ function inspector() {
         h('div', { class: 'acts' }, btn('Record again', () => recordSheet(t)), btn('Split at hits', () => splitSheet(t)), btn('Duplicate', () => change(() => { const c = clone(t); c.id = uid(); c.color = nextColor(); V().layers.splice(V().layers.indexOf(t) + 1, 0, c); S.sel = c.id; })),
           btn('Rename', () => ask('Rename layer', t.name, 'Rename', n => change(() => { T().name = n; }))), btn('Delete', () => { change(() => { const a = V().layers; a.splice(a.indexOf(t), 1); S.sel = a.length ? a[Math.max(0, a.length - 1)].id : 'mix'; }); toast(`Deleted ${t.name}`, 'Undo', () => step(S.undo, S.redo)); }, 'danger'))];
     }
-  } else if (S.tab === 'pitch') { insp = curveEditor('pitch', () => t.pitch, v => { t.pitch = v; }, src, g, col); body = [p('Pitch', 'semis', -24, 24, 0, semi, { step: 0.1 }), insp.el, h('p', { class: 'note' }, 'Works like tape: higher is also shorter.')]; }
-  else if (S.tab === 'vol') { insp = curveEditor('vol', () => t.vol, v => { t.vol = v; }, src, g, col); body = [insp.el]; }
-  else body = effects(t);
+  } else if (S.tab === 'pitch') { insp = curveEditor(CURVES.pitch, 'Pitch', () => t.pitch, v => { t.pitch = v; }, src, g, col); body = [p('Pitch', 'semis', -24, 24, 0, semi, { step: 0.1 }), insp.el, h('p', { class: 'note' }, 'Works like tape: higher is also shorter.')]; }
+  else if (S.tab === 'vol') { insp = curveEditor(CURVES.vol, 'Volume', () => t.vol, v => { t.vol = v; }, src, g, col); body = [insp.el]; }
+  else body = effects(t, col);
   const old = el.insp.querySelector('.panel'), key = S.sel + S.tab, top = old && old.dataset.key === key ? old.scrollTop : 0;
   const active = { pitch: t.semis || t.pitch.some(q => q.y), vol: t.vol.some(q => q.y !== 1), fx: t.fx.some(f => f.on) };
   el.insp.replaceChildren(h('div', { class: 'tabs', role: 'tablist', 'aria-label': mix ? 'Mix' : t.name }, h('span', { class: 'who', style: `background:${mix ? 'var(--ink)' : col}` }), Object.entries(tabs).map(([k, n]) => h('button', { type: 'button', role: 'tab', 'aria-selected': String(S.tab === k), class: active[k] ? 'used' : '', onclick: () => { S.tab = k; opened = null; inspector(); } }, n))), h('div', { class: 'panel', role: 'tabpanel', 'data-key': key }, body));
@@ -162,12 +163,20 @@ function inspector() {
 }
 const panText = v => Math.abs(v) < 0.01 ? 'Centre' : `${Math.round(Math.abs(v) * 100)} % ${v < 0 ? 'left' : 'right'}`;
 let opened = null;
-function effects(t) {
+const loudOnly = (pk, part) => { const c = pk.slice(0, Math.max(2, Math.round(pk.length / 2 * part) * 2)), m = c.reduce((a, v) => Math.max(a, Math.abs(v)), 1e-6); return c.map(v => v / m); };
+function effects(t, col) {
+  const redraw = [], bars = []; insp = { draw() { for (const f of redraw) f(); } };
+  const heard = () => { if (S.sel === 'mix') return out && loudOnly(out.pk, out.dry); const i = info.get(t.id); return i && loudOnly(i.pk, i.dry / i.len); }; // the sound as the effect gets it, in real time
+  const setting = (f, q) => { // a slider, or a curve once it is automated
+    const c = f.auto[q.k], flip = () => change(() => { if (c) delete f.auto[q.k]; else { const y = Math.min(1, Math.max(0, toPos(q, f.p[q.k]))); f.auto[q.k] = [{ x: 0, y }, { x: 1, y }]; } });
+    if (c) { const e = curveEditor(paramCurve(q), q.n, () => f.auto[q.k], v => { f.auto[q.k] = v; }, heard, g, col); redraw.push(e.draw); return h('div', { class: 'auto' }, h('div', { class: 'ahead' }, h('b', {}, q.n), btn('Remove curve', flip, 'small')), e.el); }
+    const b = slider(q, () => f.p[q.k], v => { f.p[q.k] = v; }, g); bars.push(b); return q.auto ? h('div', { class: 'prm' }, b, ibtn('curve', `Automate ${q.n}`, flip)) : b;
+  };
   return t.fx.map((f, i) => {
     const E = EFFECTS[f.type], open = opened === f.type;
     const flip = v => { change(() => { f.on = v; if (v) opened = f.type; else if (opened === f.type) opened = null; }); };
     return h('div', { class: 'fx' + (f.on ? ' on' : '') }, h('div', { class: 'fxh' }, h('button', { type: 'button', class: 'nm', 'aria-expanded': String(open), onclick: () => { if (!f.on) flip(true); else { opened = open ? null : f.type; inspector(); } } }, h('b', {}, E.name), h('span', {}, E.hint)), h('button', { type: 'button', class: 'tg', role: 'switch', 'aria-label': E.name, 'aria-checked': String(f.on), onclick: () => flip(!f.on) }, h('i'))),
-      open && f.on && h('div', { class: 'fxb' }, E.choice && segment('Type', E.choice.opts, () => f.p[E.choice.k], v => { g.begin(); f.p[E.choice.k] = v; g.end(); render(); }), E.params.map(q => slider(q, () => f.p[q.k], v => { f.p[q.k] = v; }, g)),
+      open && f.on && h('div', { class: 'fxb' }, E.choice && segment('Type', E.choice.opts, () => f.p[E.choice.k], v => { g.begin(); f.p[E.choice.k] = v; g.end(); render(); }), f.type === 'eq' && (() => { const e = eqGraph(f, g, col, () => { for (const b of bars) b.refresh(); }); redraw.push(e.draw); return e.el; })(), E.params.map(q => setting(f, q)),
         E.flag && toggle(E.flag.n, () => f.p[E.flag.k], v => { g.begin(); f.p[E.flag.k] = v; g.end(); render(); }),
         h('div', { class: 'two' }, i > 0 && btn(`Move before ${EFFECTS[t.fx[i - 1].type].name}`, () => change(() => { [t.fx[i - 1], t.fx[i]] = [t.fx[i], t.fx[i - 1]]; }), 'small'), i < t.fx.length - 1 && btn(`Move after ${EFFECTS[t.fx[i + 1].type].name}`, () => change(() => { [t.fx[i + 1], t.fx[i]] = [t.fx[i], t.fx[i + 1]]; }), 'small'))));
   });
@@ -306,14 +315,14 @@ async function restore(f) {
     const z = await unzip(f), j = z.get('foley.json'); if (!j) throw new Error('This ZIP is not a Foley backup.');
     const data = JSON.parse(new TextDecoder().decode(j)), have = new Set(await store.clipIds()); let n = 0, same = 0;
     for (const [name, b] of z) { const m = name.match(/^recordings\/(.+)\.wav$/); if (m && !have.has(m[1])) await store.putClip({ id: m[1], ...readWav(b) }); }
-    for (const s of data.sounds) { const old = S.sounds.find(x => x.id === s.id); if (old && old.updated === s.updated) { same++; continue; } if (old) { s.id = uid(); s.name += ' (backup)'; } await store.putSound(s); S.sounds.push(s); n++; }
+    for (const s of data.sounds) { upgrade(s); const old = S.sounds.find(x => x.id === s.id); if (old && old.updated === s.updated) { same++; continue; } if (old) { s.id = uid(); s.name += ' (backup)'; } await store.putSound(s); S.sounds.push(s); n++; }
     list(); toast(`Restored ${plural(n, 'sound')}.` + (same ? ` ${same} already here.` : ''));
   } catch (e) { fail(e); }
 }
 
 /* ---------- start ---------- */
 (async () => {
-  try { S.sounds = await store.sounds(); store.sweep(S.sounds).catch(() => {}); } catch (e) { fail(new Error('This browser does not let Foley store sounds. Private mode is a common reason.')); }
+  try { S.sounds = (await store.sounds()).map(upgrade); store.sweep(S.sounds).catch(() => {}); } catch (e) { fail(new Error('This browser does not let Foley store sounds. Private mode is a common reason.')); }
   list();
   if ('serviceWorker' in navigator) {
     const had = !!navigator.serviceWorker.controller, reg = await navigator.serviceWorker.register('./sw.js').catch(() => null);

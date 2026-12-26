@@ -32,7 +32,7 @@ onmessage = ({ data: q }) => {
     if (q.do === 'reset') { clips.clear(); cache.clear(); cached = 0; return; }
     if (q.do === 'render') {
       const { info, m } = render(q.v), n = m.chs[0].length;
-      const out = { n: q.n, L: m.chs[0], R: m.chs[1], info, reduced: m.reduced, peak: m.peak, pk: peaks(m.chs, Math.min(4000, Math.max(200, Math.ceil(n / SR * 400)))), src: full(peaks(m.pre, 360)) };
+      const out = { n: q.n, L: m.chs[0], R: m.chs[1], info, dry: m.dry / n, reduced: m.reduced, peak: m.peak, pk: peaks(m.chs, Math.min(4000, Math.max(200, Math.ceil(n / SR * 400)))), src: full(peaks(m.pre, 360)) };
       postMessage(out, [out.L.buffer, out.R.buffer]); return;
     }
     if (q.do === 'export') {

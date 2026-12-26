@@ -1,5 +1,6 @@
 // All sound processing. Pure functions on Float32Arrays, no browser APIs,
 // so the preview, the export and the tests run exactly the same code.
+import { EFFECTS, toValue } from './model.js';
 export const SR = 48000;
 const MAX_TAIL = 12; // seconds an echo or reverb may ring on
 const db2g = d => Math.pow(10, d / 20);
@@ -92,19 +93,34 @@ export function renderSource(clip, o) {
 }
 
 /* ---------- effects: each works on [L, R] in place ---------- */
-function biquad(d, b0, b1, b2, a1, a2) {
-  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-  for (let i = 0; i < d.length; i++) {
-    const x = d[i], y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-    x2 = x1; x1 = x; y2 = y1; y1 = Math.abs(y) < 1e-20 ? 0 : y; d[i] = y;
+// State variable filters (after Andrew Simper): they stay stable while a curve moves them.
+function stage(kind, f, q, dB = 0) {
+  const A = Math.pow(10, dB / 40); let g = Math.tan(Math.PI * clamp(f, 10, SR * 0.49) / SR), k = 1 / q, m;
+  if (kind === 'low') m = [0, 0, 1]; else if (kind === 'high') m = [1, -k, -1];
+  else if (kind === 'bell') { k = 1 / (q * A); m = [1, k * (A * A - 1), 0]; }
+  else if (kind === 'loshelf') { g /= Math.sqrt(A); m = [1, k * (A - 1), A * A - 1]; }
+  else { g *= Math.sqrt(A); m = [A * A, k * (1 - A) * A, 1 - A * A]; }
+  const a1 = 1 / (1 + g * (g + k)); return { g, k, m, a1, a2: g * a1, a3: g * g * a1 };
+}
+const STEP = 32; // automation moves the settings every 32 samples
+function run(d, make, tick) { // make() gives the list of stages for the current settings
+  let co = make(); const s = new Float64Array(co.length * 2);
+  for (let i = 0; i < d.length; i += STEP) {
+    if (tick) { tick(i); co = make(); } const e = Math.min(d.length, i + STEP);
+    for (let n = 0; n < co.length; n++) {
+      const { a1, a2, a3, m: [m0, m1, m2] } = co[n]; let x1 = s[2 * n], x2 = s[2 * n + 1];
+      for (let j = i; j < e; j++) { const v0 = d[j], v3 = v0 - x2, v1 = a1 * x1 + a2 * v3, v2 = x2 + a2 * x1 + a3 * v3; x1 = 2 * v1 - x1; x2 = 2 * v2 - x2; d[j] = m0 * v0 + m1 * v1 + m2 * v2; }
+      s[2 * n] = Math.abs(x1) < 1e-20 ? 0 : x1; s[2 * n + 1] = Math.abs(x2) < 1e-20 ? 0 : x2;
+    }
   }
 }
-function pass(d, f, high) { // 24 dB per octave Butterworth
-  const w = 2 * Math.PI * clamp(f, 10, SR * 0.49) / SR, cs = Math.cos(w), sn = Math.sin(w);
-  for (const q of [0.5412, 1.3066]) {
-    const al = sn / (2 * q), a0 = 1 + al, k = high ? (1 + cs) / 2 : (1 - cs) / 2;
-    biquad(d, k / a0, (high ? -2 * k : 2 * k) / a0, k / a0, -2 * cs / a0, (1 - al) / a0);
-  }
+const cutStages = (kind, f, reso = 0) => [stage(kind, f, 0.5412), stage(kind, f, 1.3066 * (1 + 9 * reso * reso))]; // 24 dB per octave
+const pass = (d, f, kind) => run(d, () => cutStages(kind, f));
+const eqStages = p => [stage('loshelf', p.f1, 0.7, p.g1), stage('bell', p.f2, p.q, p.g2), stage('bell', p.f3, p.q, p.g3), stage('hishelf', p.f4, 0.7, p.g4)];
+export function eqResponse(p, f) { // in dB, for the graph
+  let dB = 0; const t = Math.tan(Math.PI * Math.min(f, SR * 0.49) / SR);
+  for (const { g, k, m } of eqStages(p)) { const w = t / g, re = 1 - w * w, im = k * w, n = re * re + im * im, nr = m[2], ni = m[1] * w; dB += 20 * Math.log10(Math.hypot(m[0] + (nr * re + ni * im) / n, (ni * re - nr * im) / n)); }
+  return dB;
 }
 const peakOf = chs => { let p = 0; for (const d of chs) for (let i = 0; i < d.length; i++) { const v = Math.abs(d[i]); if (v > p) p = v; } return p; };
 
@@ -139,45 +155,48 @@ function down2(d) {
 }
 
 export const FX = {
-  filter(chs, p) {
-    for (const d of chs) { if (p.lo > 21) pass(d, p.lo, true); if (p.hi < 19900) pass(d, p.hi, false); }
+  filter(chs, p, tick, auto = {}) {
+    const lo = p.lo > 21 || auto.lo, hi = p.hi < 19900 || auto.hi;
+    if (lo || hi) for (const d of chs) run(d, () => [...(lo ? cutStages('high', p.lo, p.reso) : []), ...(hi ? cutStages('low', p.hi, p.reso) : [])], tick);
   },
-  distortion(chs, p) {
+  eq(chs, p, tick) { for (const d of chs) run(d, () => eqStages(p), tick); },
+  distortion(chs, p, tick, auto = {}) {
     const dry = chs.map(d => d.slice()), pk = peakOf(chs);
     if (pk < 1e-7) return;
     if (p.type === 'crush') { // fewer bits and a lower sample rate, on purpose without smoothing
-      const steps = Math.pow(2, 9 - 7.5 * p.drive), hold = 1 + 23 * p.drive * p.drive;
-      for (const d of chs) { let h = 0, c = 1e9; for (let i = 0; i < d.length; i++) { if (c >= hold) { h = Math.round(d[i] / pk * steps) / steps * pk; c -= c > 1e8 ? 1e9 : hold; } d[i] = h; c++; } }
+      let steps, hold; const set = i => { tick?.(i); steps = Math.pow(2, 9 - 7.5 * p.drive); hold = 1 + 23 * p.drive * p.drive; };
+      for (const d of chs) { let h = 0, c = 1e9; set(0); for (let i = 0; i < d.length; i++) { if (tick && i % STEP === 0) set(i); if (c >= hold) { h = Math.round(d[i] / pk * steps) / steps * pk; c -= c > 1e8 ? 1e9 : hold; } d[i] = h; c++; } }
     } else {
-      const g = Math.pow(10, p.drive * 2.1) / pk, hard = p.type === 'hard', bias = hard ? 0 : 0.18, off = Math.tanh(bias);
+      const hard = p.type === 'hard', bias = hard ? 0 : 0.18, off = Math.tanh(bias);
       chs.forEach((d, c) => {
-        const o = up2(up2(d));
-        for (let i = 0; i < o.length; i++) { const x = o[i] * g; o[i] = hard ? (x > 1 ? 1 : x < -1 ? -1 : x) : Math.tanh(x + bias) - off; }
+        const o = up2(up2(d)); let g = Math.pow(10, p.drive * 2.1) / pk;
+        for (let i = 0; i < o.length; i++) { if (tick && i % (STEP * 4) === 0) { tick(i / 4); g = Math.pow(10, p.drive * 2.1) / pk; } const x = o[i] * g; o[i] = hard ? (x > 1 ? 1 : x < -1 ? -1 : x) : Math.tanh(x + bias) - off; }
         d.set(down2(down2(o)));
       });
       if (!hard) for (const d of chs) dcBlock(d);
     }
-    for (const d of chs) if (p.tone < 19900) pass(d, p.tone, false);
+    for (const d of chs) if (auto.tone) run(d, () => cutStages('low', p.tone), tick); else if (p.tone < 19900) pass(d, p.tone, 'low');
     const k = pk / (peakOf(chs) || 1); // same peak in and out, so more drive isn't just more volume
-    chs.forEach((d, c) => { for (let i = 0; i < d.length; i++) d[i] = dry[c][i] * (1 - p.mix) + d[i] * k * p.mix; });
+    chs.forEach((d, c) => { for (let i = 0; i < d.length; i++) { if (tick && i % STEP === 0) tick(i); d[i] = dry[c][i] * (1 - p.mix) + d[i] * k * p.mix; } });
   },
-  compressor(chs, p) {
+  compressor(chs, p, tick) {
     const [L, R] = chs, at = Math.exp(-1 / (SR * p.attack / 1000)), rl = Math.exp(-1 / (SR * p.release / 1000));
-    const slope = 1 / p.ratio - 1, knee = 6, mk = p.makeup || 0;
+    let slope = 1 / p.ratio - 1, mk = p.makeup || 0; const knee = 6;
     let env = 0;
     for (let i = 0; i < L.length; i++) {
+      if (tick && i % STEP === 0) { tick(i); slope = 1 / p.ratio - 1; mk = p.makeup || 0; }
       const v = Math.max(Math.abs(L[i]), Math.abs(R[i])), over = 20 * Math.log10(v + 1e-9) - p.threshold;
       const red = over <= -knee / 2 ? 0 : over >= knee / 2 ? over * slope : slope * (over + knee / 2) ** 2 / (2 * knee);
       env = red < env ? red + (env - red) * at : red + (env - red) * rl;
       const g = Math.exp((env + mk) * 0.11512925464970229); L[i] *= g; R[i] *= g;
     }
   },
-  phaser(chs, p) {
+  phaser(chs, p, tick) {
     chs.forEach((d, c) => {
-      const x1 = new Float32Array(6), y1 = new Float32Array(6), inc = 2 * Math.PI * p.rate / SR;
+      const x1 = new Float32Array(6), y1 = new Float32Array(6);
       let ph = c * Math.PI / 2, fb = 0, a = 0;
       for (let i = 0; i < d.length; i++) {
-        if ((i & 15) === 0) { const f = 300 * Math.pow(2, p.depth * 4 * (0.5 + 0.5 * Math.sin(ph))), t = Math.tan(Math.PI * f / SR); a = (t - 1) / (t + 1); ph += inc * 16; }
+        if ((i & 15) === 0) { if (tick && i % STEP === 0) tick(i); const f = 300 * Math.pow(2, p.depth * 4 * (0.5 + 0.5 * Math.sin(ph))), t = Math.tan(Math.PI * f / SR); a = (t - 1) / (t + 1); ph += 32 * Math.PI * p.rate / SR; }
         let s = d[i] + fb * p.feedback;
         for (let k = 0; k < 6; k++) { const y = a * s + x1[k] - a * y1[k]; x1[k] = s; y1[k] = y; s = y; }
         fb = Math.abs(s) < 1e-20 ? 0 : s;
@@ -185,10 +204,11 @@ export const FX = {
       }
     });
   },
-  echo(chs, p) {
+  echo(chs, p, tick) {
     const [L, R] = chs, n = Math.max(1, Math.round(p.time / 1000 * SR)), bl = new Float32Array(n), br = new Float32Array(n);
-    const lp = 1 - Math.exp(-2 * Math.PI * p.tone / SR); let k = 0, zl = 0, zr = 0;
+    let lp = 1 - Math.exp(-2 * Math.PI * p.tone / SR); let k = 0, zl = 0, zr = 0;
     for (let i = 0; i < L.length; i++) {
+      if (tick && i % STEP === 0) { tick(i); lp = 1 - Math.exp(-2 * Math.PI * p.tone / SR); }
       const el = bl[k], er = br[k], l = L[i], r = R[i];
       zl += lp * (el - zl); zr += lp * (er - zr);
       if (p.pingpong) { bl[k] = (l + r) * 0.5 + zr * p.feedback; br[k] = zl * p.feedback; }
@@ -197,15 +217,16 @@ export const FX = {
       L[i] = l + el * p.mix; R[i] = r + er * p.mix;
     }
   },
-  reverb(chs, p) {
+  reverb(chs, p, tick) {
     const [L, R] = chs, N = 8, base = [29.7, 37.1, 41.1, 43.7, 53.3, 59.9, 67.1, 73.9], sz = 0.25 + 1.5 * p.size;
     const bufs = base.map(ms => new Float32Array(Math.round(ms * sz / 1000 * SR) | 1)), idx = new Int32Array(N), z = new Float32Array(N);
-    const g = bufs.map(b => Math.pow(10, -3 * b.length / SR / p.decay)), damp = 1 - Math.exp(-2 * Math.PI * p.tone / SR);
+    const g = bufs.map(b => Math.pow(10, -3 * b.length / SR / p.decay)); let damp = 1 - Math.exp(-2 * Math.PI * p.tone / SR);
     const pre = new Float32Array(Math.max(1, Math.round((p.predelay || 0) / 1000 * SR)) * 2); let pi = 0;
     const ap = [[4.77, 3.59, 12.73, 9.31], [5.03, 3.41, 12.11, 9.77]].map(a => a.map(ms => ({ b: new Float32Array(Math.round(ms * (0.5 + sz / 2) / 1000 * SR)), i: 0 })));
     const v = new Float64Array(N), lvl = 0.42 / Math.sqrt(Math.max(0.15, p.decay)) + 0.1;
     const diff = (x, set) => { for (const q of set) { const y = q.b[q.i], w = x + y * 0.62; q.b[q.i] = w; if (++q.i === q.b.length) q.i = 0; x = y - w * 0.62; } return x; };
     for (let i = 0; i < L.length; i++) {
+      if (tick && i % STEP === 0) { tick(i); damp = 1 - Math.exp(-2 * Math.PI * p.tone / SR); }
       const pl = pre[pi], pr = pre[pi + 1]; pre[pi] = L[i]; pre[pi + 1] = R[i]; pi += 2; if (pi === pre.length) pi = 0;
       const il = diff(pl, ap[0]), ir = diff(pr, ap[1]);
       for (let k = 0; k < N; k++) { z[k] += damp * (bufs[k][idx[k]] - z[k]); v[k] = z[k] * g[k]; }
@@ -219,8 +240,9 @@ export const FX = {
 function dcBlock(d) { let x1 = 0, y = 0; for (let i = 0; i < d.length; i++) { const x = d[i]; y = x - x1 + 0.9987 * y; x1 = x; d[i] = y; } }
 
 const tailOf = f => !f.on ? 0 : f.type === 'reverb' ? f.p.decay * 1.1 + (f.p.predelay || 0) / 1000
-  : f.type === 'echo' ? f.p.time / 1000 * (1 + (f.p.feedback > 0.01 ? Math.log(0.001) / Math.log(f.p.feedback) : 0))
-  : f.type === 'phaser' || f.type === 'filter' ? 0.05 : 0;
+  : f.type === 'echo' ? f.p.time / 1000 * (1 + (loudest(f) > 0.01 ? Math.log(0.001) / Math.log(loudest(f)) : 0))
+  : f.type === 'phaser' || f.type === 'filter' || f.type === 'eq' ? 0.05 : 0;
+const loudest = f => f.auto?.feedback ? Math.max(...f.auto.feedback.map(q => q.y)) * 0.9 : f.p.feedback; // 0.9 is the top of the range
 
 function chain(chs, fx) {
   const act = (fx || []).filter(f => f.on);
@@ -228,7 +250,10 @@ function chain(chs, fx) {
   const tail = Math.min(MAX_TAIL, act.reduce((s, f) => s + tailOf(f), 0));
   let out = chs.map(d => { const w = new Float32Array(d.length + Math.ceil(tail * SR)); w.set(d); return w; });
   const dry = chs[0].length;
-  for (const f of act) FX[f.type](out, f.p);
+  for (const f of act) { // curves run over the sound itself, the ringing afterwards keeps their last value
+    const p = { ...f.p }, moving = EFFECTS[f.type].params.filter(q => f.auto?.[q.k]);
+    FX[f.type](out, p, moving.length ? i => { const x = Math.min(1, i / dry); for (const q of moving) p[q.k] = toValue(q, curveAt(f.auto[q.k], x)); } : null, f.auto || {});
+  }
   return trimTail(out, dry, 0.0003);
 }
 function trimTail(chs, min, thr) { // drop inaudible ringing and end softly
@@ -273,10 +298,10 @@ export function mixdown(parts, master) { // parts: [{chs, start}]
   const pre = [new Float32Array(n), new Float32Array(n)];
   for (const p of parts) { const s = Math.round(p.start * SR); for (let c = 0; c < 2; c++) { const d = p.chs[c], w = pre[c]; for (let i = 0; i < d.length; i++) w[s + i] += d[i]; } }
   const keep = pre.map(d => d.slice());
-  let out = chain(renderSource({ sr: SR, ch: pre }, { ...master, in: 0, out: undefined }), master.fx);
+  const src = renderSource({ sr: SR, ch: pre }, { ...master, in: 0, out: undefined }), dry = src[0].length, out = chain(src, master.fx);
   if (master.normalize) { const pk = peakOf(out); if (pk > 1e-5) { const k = db2g(CEILING) / pk; for (const d of out) for (let i = 0; i < d.length; i++) d[i] *= k; } }
   const reduced = limit(out, CEILING);
-  return { chs: out, pre: keep, reduced, peak: 20 * Math.log10(peakOf(out) + 1e-9) };
+  return { chs: out, dry, pre: keep, reduced, peak: 20 * Math.log10(peakOf(out) + 1e-9) };
 }
 
 export function resample(chs, from, to) {

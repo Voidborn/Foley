@@ -105,3 +105,36 @@ test('speed: 5 s layer with every effect', () => {
   renderLayer(clip(n), { ...flat, semis: 3, fx: [['filter', { lo: 100, hi: 9000 }], ['distortion', { type: 'warm', drive: 0.5, tone: 9000, mix: 1 }], ['compressor', { threshold: -20, ratio: 4, attack: 5, release: 100 }], ['phaser', { rate: 1, depth: 0.5, feedback: 0.3, mix: 1 }], ['echo', { time: 200, feedback: 0.4, tone: 5000, mix: 0.4 }], ['reverb', { size: 0.5, decay: 2, tone: 6000, mix: 0.4 }]].map(([type, p]) => ({ type, on: true, p })) });
   console.log(`   ${Math.round(performance.now() - t)} ms`);
 });
+
+/* ---------- EQ and automation ---------- */
+import { eqResponse } from '../js/dsp.js';
+import { EFFECTS, toPos, upgrade, newSound, newLayer } from '../js/model.js';
+const defs = t => Object.fromEntries(EFFECTS[t].params.map(q => [q.k, q.def]));
+const pos = (t, k, v) => toPos(EFFECTS[t].params.find(q => q.k === k), v);
+const through = (d, f) => renderLayer(clip(d), { ...flat, fx: [{ on: true, auto: {}, ...f }] }).chs[0];
+const dBat = (f, p) => 20 * Math.log10(rms(through(sine(f, 0.5, 0.1), { type: 'eq', p }), 8000, 20000) / (0.1 * Math.SQRT1_2));
+test('EQ does what its graph shows', () => {
+  const p = { ...defs('eq'), g1: 9, g2: -12, g3: 6, g4: -9, q: 2 };
+  for (const f of [50, 120, 400, 1000, 3000, 8000, 15000]) assert.ok(Math.abs(dBat(f, p) - eqResponse(p, f)) < 0.3, `${f} Hz: ${dBat(f, p)} vs ${eqResponse(p, f)}`);
+  assert.ok(Math.abs(eqResponse(p, 400) + 12) < 1.5); assert.ok(Math.abs(dBat(1000, defs('eq'))) < 0.01);
+});
+test('a filter sweep opens over time and stays calm with full resonance', () => {
+  const n = Float32Array.from({ length: SR }, () => Math.random() * 0.4 - 0.2), auto = { hi: [{ x: 0, y: pos('filter', 'hi', 200) }, { x: 1, y: 1 }] };
+  const o = through(n, { type: 'filter', p: { ...defs('filter'), lo: 20 }, auto }); assert.ok(rms(o, 1000, 6000) < rms(o, 40000, 47000) * 0.3);
+  const r = through(n, { type: 'filter', p: { ...defs('filter'), lo: 20, reso: 1 }, auto: { hi: Array.from({ length: 41 }, (_, i) => ({ x: i / 40, y: i % 2 })) } }); assert.ok(clean([r]) && peak(r) < 4, String(peak(r)));
+});
+test('a flat curve sounds the same as the fixed setting, for every effect', () => {
+  const n = Float32Array.from({ length: SR / 2 }, (_, i) => (Math.random() * 0.4 - 0.2) * Math.exp(-i / 9000));
+  for (const [type, e] of Object.entries(EFFECTS)) for (const kind of e.choice ? Object.keys(e.choice.opts) : ['']) for (const q of e.params.filter(q => q.auto)) {
+    const p = { ...defs(type), ...(type === 'filter' && { hi: 5000 }), ...(kind && { type: kind }) }, y = toPos(q, p[q.k]), a = through(n, { type, p }), b = through(n, { type, p: { ...p, [q.k]: q.min }, auto: { [q.k]: [{ x: 0, y }, { x: 1, y }] } });
+    let m = 0; for (let i = 0; i < Math.min(a.length, b.length); i++) m = Math.max(m, Math.abs(a[i] - b[i])); assert.ok(m < 0.004, `${type} ${kind} ${q.k}: ${m}`);
+  }
+});
+test('every curve can swing over its full range without blowing up', () => {
+  const n = Float32Array.from({ length: SR / 2 }, () => Math.random() - 0.5);
+  for (const [type, e] of Object.entries(EFFECTS)) for (const q of e.params.filter(q => q.auto)) { const o = through(n, { type, p: { ...defs(type), ...(e.choice && { type: 'warm' }) }, auto: { [q.k]: [0, 1, 0, 1].map((y, i) => ({ x: i / 3, y })) } }); assert.ok(clean([o]) && peak(o) < 12, `${type} ${q.k} ${peak(o)}`); }
+});
+test('sounds from the first version keep their settings and gain the new effects', () => {
+  const s = newSound('old'), v = s.variants[0]; v.layers.push(newLayer('c', 1)); for (const t of [v.master, v.layers[0]]) { t.fx = t.fx.filter(f => f.type !== 'eq').reverse(); for (const f of t.fx) { delete f.auto; delete f.p.reso; } } v.layers[0].fx[0].p.mix = 0.77; const first = v.layers[0].fx[0].type;
+  upgrade(s); const fx = v.layers[0].fx; assert.equal(fx.length, 7); assert.equal(fx[0].type, first); assert.equal(fx[0].p.mix, 0.77); assert.ok(fx.every(f => f.auto)); assert.equal(fx.find(f => f.type === 'filter').p.reso, 0); assert.equal(JSON.stringify(upgrade(JSON.parse(JSON.stringify(s)))), JSON.stringify(s));
+});

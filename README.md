@@ -29,7 +29,7 @@ With every release, raise `VERSION` in `sw.js`. Phones then offer the new versio
 | `js/hits.js` | Finds the separate hits in one take |
 | `js/audio.js`, `js/rec-worklet.js` | Playback, microphone, file import |
 | `js/model.js` | What a sound consists of, effect settings, presets, file names |
-| `js/timeline.js`, `js/curve.js`, `js/ui.js` | Layer view, curves, controls |
+| `js/timeline.js`, `js/curve.js`, `js/eq.js`, `js/ui.js` | Layer view, curves, EQ graph, controls |
 | `js/store.js`, `js/zip.js` | Storage on the device, backups |
 | `js/main.js` | Screens and everything that connects them |
 
