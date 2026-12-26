@@ -217,25 +217,44 @@ function recordSheet(redo) {
 async function splitSheet(l) { // one take with several hits -> one variant per hit
   player.stop(); const clip = await store.getClip(l.clip); if (!clip) { toast('This recording is missing.'); return; }
   const pk = peaks(clip.ch.map(d => d.subarray(Math.round(l.in * clip.sr), Math.round(l.out * clip.sr))), 700), top = pk.reduce((m, v) => Math.max(m, Math.abs(v)), 1e-6), shape = pk.map(v => v / top), span = l.out - l.in;
-  let sens = 0.5, even = true, hits = []; const cv = h('canvas', { role: 'img', 'aria-label': 'Hits in this take' }), st = h('p', { role: 'status' }), H = 116, n = () => hits.filter(x => x.on).length;
+  let sens = 0.5, even = true, hits = [], act = null, heard = [], round = 0, frame = 0; const cv = h('canvas', { role: 'img', 'aria-label': 'Hits in this take' }), st = h('p', { role: 'status' }), H = 116, n = () => hits.filter(x => x.on).length;
   const X = (t, w) => (t - l.in) / span * w;
   const draw = () => {
     const w = cv.parentNode?.clientWidth; if (!w) return; const c = fitCanvas(cv, w, H), css = getComputedStyle(document.documentElement); let k = 0; c.font = '700 15px Barlow, system-ui'; c.textAlign = 'center';
-    for (const x of hits) { const a = X(x.in, w), b = Math.max(a + 3, X(x.out, w)); c.fillStyle = x.on ? LEADER[l.color % 8] : css.getPropertyValue('--line'); c.fillRect(a, 24, b - a, H - 24); if (x.on) { c.fillStyle = css.getPropertyValue('--ink'); c.fillText(String(++k), Math.min(w - 8, Math.max(8, (a + b) / 2)), 17); } }
+    for (const x of hits) { const a = X(x.in, w), b = Math.max(a + 3, X(x.out, w)); c.fillStyle = x.on ? LEADER[l.color % 8] : css.getPropertyValue('--line'); c.fillRect(a, 24, b - a, H - 24); c.fillStyle = css.getPropertyValue(x.on ? '--ink' : '--mute'); if (x.on) c.fillText(String(++k), Math.min(w - 8, Math.max(8, (a + b) / 2)), 17);
+      if (x === act) { c.strokeStyle = css.getPropertyValue('--ink'); c.lineWidth = 3; c.strokeRect(a + 1.5, 25.5, Math.max(1, b - a - 3), H - 27); } }
     c.fillStyle = css.getPropertyValue('--ink'); wave(c, shape, 0, w, 24 + (H - 24) / 2, (H - 24) / 2 - 6);
-    st.textContent = !hits.length ? 'No hits found. Raise the sensitivity.' : hits.length === 1 ? 'Only one hit found. Raise the sensitivity to find quieter ones.' : 'Tap a hit to leave it out.';
+    st.textContent = !hits.length ? 'No hits found. Raise the sensitivity.' : hits.length === 1 ? 'Only one hit found. Raise the sensitivity to find quieter ones.' : !act ? 'Tap a hit to listen to it.' : act.on ? `Hit ${hits.filter(x => x.on).indexOf(act) + 1} of ${n()}` : 'This hit is left out.';
+    skip.lastChild.textContent = act && !act.on ? 'Use this hit' : 'Leave out this hit'; skip.disabled = !act; const p = player.playing || heard.length > 0; all.replaceChildren(icon(p ? 'stop' : 'play'), p ? 'Stop' : 'Play all'); all.disabled = !p && !n();
     go.lastChild.textContent = n() > 1 ? `Make ${n()} variants` : 'Make variants'; go.disabled = n() < 2;
   };
-  const find = () => { hits = findHits(clip.ch, clip.sr, l.in, l.out, sens).map(x => ({ ...x, on: true })); draw(); };
-  cv.addEventListener('click', e => { const b = cv.getBoundingClientRect(), t = l.in + (e.clientX - b.left) / b.width * span; const x = hits.find((q, i) => t >= q.in && t < (hits[i + 1]?.in ?? Infinity)); if (x) { x.on = !x.on; draw(); } });
+  const level = x => even ? 20 * Math.log10(Math.max(x.peak, ...hits.filter(y => y.on).map(y => y.peak)) / x.peak) : 0;
+  const cut = (q, x) => Object.assign(q, { in: x.in, out: x.out, gain: Math.min(36, Math.round((q.gain + level(x)) * 10) / 10) });
+  const hush = () => { round++; heard = []; cancelAnimationFrame(frame); player.stop(); };
+  async function listen(list) { // the hits as they will sound: this layer's settings and effects, without the other layers
+    hush(); const me = round; if (!list.length) return; heard = list.map(hit => ({ hit, at: Infinity })); prime(); draw();
+    try {
+      const got = []; let len = 0;
+      for (const hit of list) { const q = cut(clone(l), hit); Object.assign(q, { start: 0, mute: false, solo: false }); const b = await job({ do: 'render', v: { ...clone(V()), layers: [q] } }); if (me !== round) return; got.push({ hit, b, at: len }); len += Math.min(b.L.length, Math.round((hit.out - hit.in + 0.6) * 48000)) + 7200; }
+      const total = Math.max(...got.map(x => x.at + x.b.L.length)), mix = { L: new Float32Array(total), R: new Float32Array(total) };
+      for (const x of got) for (const c of 'LR') { const w = mix[c], d = x.b[c]; for (let i = 0; i < d.length; i++) w[x.at + i] += d[i]; }
+      heard = got.map(x => ({ hit: x.hit, at: x.at / 48000 })); let on = false;
+      const follow = () => { if (me !== round) return; if (player.playing) { on = true; const x = heard.findLast(y => y.at <= player.pos + 0.01); if (x && x.hit !== act) { act = x.hit; draw(); } } else if (on) { heard = []; draw(); return; } frame = requestAnimationFrame(follow); };
+      follow(); await player.play(mix); if (me === round && !player.playing) { heard = []; cancelAnimationFrame(frame); draw(); }
+    } catch (e) { if (me === round) { hush(); draw(); fail(e); } }
+  }
+  const all = btn('Play all', () => { if (player.playing || heard.length) { hush(); draw(); } else listen(hits.filter(x => x.on)); }, '', 'play');
+  const skip = btn('Leave out this hit', () => { if (!act) return; hush(); act.on = !act.on; draw(); });
+  const find = () => { hush(); act = null; hits = findHits(clip.ch, clip.sr, l.in, l.out, sens).map(x => ({ ...x, on: true })); draw(); };
+  cv.addEventListener('click', e => { const b = cv.getBoundingClientRect(), t = l.in + (e.clientX - b.left) / b.width * span; const x = hits.find((q, i) => t >= q.in && t < (hits[i + 1]?.in ?? Infinity)); if (x) { act = x; listen([x]); } });
   const go = btn('Make variants', () => {
-    const use = hits.filter(x => x.on), loud = Math.max(...use.map(x => x.peak)), v = V(), id = l.id, from = S.vi;
-    const made = use.map((x, i) => { const c = i ? copyVariant(v) : clone(v), q = c.layers[v.layers.findIndex(y => y.id === id)]; const g2 = even ? 20 * Math.log10(loud / x.peak) : 0; Object.assign(q, { in: x.in, out: x.out, gain: Math.min(36, Math.round((q.gain + g2) * 10) / 10) }); return c; });
+    hush(); const use = hits.filter(x => x.on), v = V(), id = l.id, from = S.vi;
+    const made = use.map((x, i) => { const c = i ? copyVariant(v) : clone(v), q = c.layers[v.layers.findIndex(y => y.id === id)]; cut(q, x); return c; });
     d.close(); change(() => { S.cur.variants.splice(from, 1, ...made); }); goVar(from); toast(`Made ${made.length} variants.`, 'Undo', () => { player.stop(); step(S.undo, S.redo); });
   }, 'pri wide');
   const g0 = { begin() {}, touch: () => find(), end() {} };
-  const d = sheet(`Split ${l.name}`, () => [h('p', {}, V().layers.length > 1 ? 'Every hit becomes its own variant. The other layers and all effects are copied along.' : 'Every hit becomes its own variant, with the same effects.'), h('div', { class: 'split' }, cv), st,
-    slider({ n: 'Sensitivity', min: 0, max: 1, def: 0.5, fmt: v => Math.round(v * 100) + ' %' }, () => sens, v => { sens = v; }, g0), toggle('Make all hits equally loud', () => even, v => { even = v; }), go]);
+  const d = sheet(`Split ${l.name}`, () => [h('p', {}, V().layers.length > 1 ? 'Every hit becomes its own variant. The other layers and all effects are copied along.' : 'Every hit becomes its own variant, with the same effects.'), h('div', { class: 'split' }, cv), st, h('div', { class: 'two' }, all, skip),
+    slider({ n: 'Sensitivity', min: 0, max: 1, def: 0.5, fmt: v => Math.round(v * 100) + ' %' }, () => sens, v => { sens = v; }, g0), toggle('Make all hits equally loud', () => even, v => { even = v; if (player.playing || heard.length) { hush(); draw(); } }), go], { onclose: () => { hush(); } });
   find();
 }
 function pick(accept, multiple, done) { const i = h('input', { type: 'file', accept, multiple, style: 'display:none' }); i.addEventListener('change', () => { if (i.files.length) done([...i.files]); i.remove(); }); document.body.append(i); i.click(); }
